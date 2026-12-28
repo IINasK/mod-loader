@@ -12,6 +12,8 @@ internal sealed class GeneralP2PDiagnosticDialog : GeneralDialog {
             case "local_failure":return T("Falha na conexão local","Local connection failed");
             case "local_service_unavailable":return T("Serviço P2P indisponível","P2P service unavailable");
             case "peer_unreachable":return T("Anfitrião desconectado","Host unreachable");
+            case "connection_lost":return T("Conexão perdida","Connection lost");
+            case P2PService.HostPreparationFailed:return T("Falha no preparo do pacote","Package preparation failed");
             case "peer_connected_waiting_for_approval":return T("Aguardando aprovação","Waiting for approval");
             case "choice_failed":return T("Falha na comparação","Comparison failed");
             case "transfer_failed":return T("Falha na transferência","Transfer failed");

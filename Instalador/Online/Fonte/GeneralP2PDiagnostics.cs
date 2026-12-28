@@ -129,7 +129,10 @@ internal sealed partial class P2PService {
 
     internal void SendDiagnostic(P2PSession session){
         if(!CanSendDiagnostic(session))throw new IOException(GeneralStyle.T("Escolha um recebimento P2P.","Choose a P2P download."));
-        QueueDiagnostic(session,DiagnosticFor(session,"manual"),false);
+        var latest=GetConnectionDiagnostic(session.Id);
+        string phase=latest!=null&&(latest.Phase==HostPreparationFailed||latest.Phase=="connection_lost")
+            ?latest.Phase:"manual";
+        QueueDiagnostic(session,DiagnosticFor(session,phase),false);
     }
 
     internal void ReportDiagnosticFailure(P2PSession session,string phase,Exception error){
@@ -284,20 +287,39 @@ internal sealed partial class P2PService {
             if(!sessions.TryGetValue(attempt.Folder,out session)||session.Discarded)continue;
             if(session.Paused||session.Held||session.RecoveryPending)continue;
             string phase=attempt.Report.Phase;
-            if(phase=="connected"||phase=="local_failure")continue;
-            if(attempt.Sender&&(phase==HostDeclined||phase==HostApproved))continue;
+            if(phase=="local_failure"||phase==HostDeclined||session.Completed&&phase=="connected")continue;
+            // Approval is not proof that the host could prepare the selected files.
+            if(attempt.Sender&&session.CompareBeforePack&&session.Recipients.Length>0&&
+                !session.Completed&&session.PayloadHash==null&&session.Error!=null){
+                ConnectionDiagnosticPhase(session.Id,HostPreparationFailed);continue;
+            }
+            if(!session.Completed&&session.DisconnectedUtc!=null&&!session.ConnectionObserved&&session.Phase==null){
+                if(phase!=HostPreparationFailed)ConnectionDiagnosticPhase(session.Id,"connection_lost");
+                continue;
+            }
             if(attempt.Sender&&(session.Peer!=null||session.Recipients.Length!=0)){
-                ConnectionDiagnosticPhase(session.Id,"host_approved");continue;
+                if(phase!=HostApproved)ConnectionDiagnosticPhase(session.Id,HostApproved);
+                continue;
+            }
+            string decision=null;
+            if(!attempt.Sender&&session.CompareBeforePack&&!session.Completed&&session.Phase==null&&session.PayloadHash==null){
+                decision=ReadHostDecision(session,Engine.Device);
+                if(decision==HostPreparationFailed||decision==HostDeclined){
+                    ConnectionDiagnosticPhase(session.Id,decision);continue;
+                }
             }
             if(!attempt.Sender&&(session.Completed||session.Phase!=null||
-                (session.CompareBeforePack&&HasSyncPreview(session)))){
-                ConnectionDiagnosticPhase(session.Id,"connected");continue;
+                (session.CompareBeforePack&&(session.PayloadHash!=null||HasSyncPreview(session))))){
+                if(phase!="connected")ConnectionDiagnosticPhase(session.Id,"connected");
+                continue;
             }
             if(!attempt.Sender){
-                string decision=ReadHostDecision(session,Engine.Device);
                 if(decision!=null){
                     ConnectionDiagnosticPhase(session.Id,decision);
                     continue;
+                }
+                if(phase=="connection_lost"&&session.ConnectionObserved){
+                    ConnectionDiagnosticPhase(session.Id,"peer_connected_waiting_for_approval");continue;
                 }
             }
             if(attempt.ReportedDelay||(now-attempt.Started).TotalSeconds<30||

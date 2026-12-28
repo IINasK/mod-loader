@@ -85,6 +85,7 @@ $extensions += @('GeneralRedesignTests.cs','GeneralScroll.cs','GeneralActionsMen
 $extensions += @('GeneralP2PDeferred.cs','GeneralP2PDeferredTests.cs','GeneralP2PAcceptance.cs','GeneralP2PLifecycle.cs','GeneralP2PLifecycleTests.cs','GeneralP2PAutomaticTests.cs')|ForEach-Object {Join-Path $PSScriptRoot $_}
 $extensions += @('GeneralP2PPack.cs','GeneralP2PEngine.cs','P2PProcessJob.cs','GeneralP2PService.cs','GeneralSyncReview.cs','GeneralP2PDialog.cs','GeneralP2PTests.cs','GeneralP2PDiagnostics.cs','GeneralP2PDiagnosticDialog.cs','GeneralP2PDiagnosticTests.cs')|ForEach-Object {Join-Path $PSScriptRoot $_}
 $extensions += Join-Path $PSScriptRoot 'GeneralP2PUiTests.cs'
+$extensions += Join-Path $PSScriptRoot 'GeneralP2PWanTests.cs'
 $extensions += Join-Path $PSScriptRoot 'GeneralP2PCleanup.cs'
 $extensions += Join-Path $PSScriptRoot 'GeneralP2PCleanupTests.cs'
 $extensions += Join-Path $PSScriptRoot 'InstalledSnapshotMaintenance.cs'

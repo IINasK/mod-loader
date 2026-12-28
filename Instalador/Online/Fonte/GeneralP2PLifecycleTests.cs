@@ -494,14 +494,25 @@ internal static class GeneralP2PLifecycleTests {
                 var sent=host.BeginDeferred(state,state.List.Mods.Select(m=>m.Id),true,compareBeforePack:true,modsOnly:true);
                 id=sent.Id;
                 var incoming=receiver.Accept(host.Invitation(sent),target,true);
+                host.ArmConnectionDiagnostic(id,true);
+                receiver.ArmConnectionDiagnostic(id,false);
                 ConnectTo(receiver,host);
                 Wait(()=>sent.Error!=null&&receiver.TransferStatus(incoming).HostDecision==P2PService.HostPreparationFailed,
                     "A failed preparation did not reach the other side.");
+                Wait(()=>host.GetConnectionDiagnostic(id).Phase==P2PService.HostPreparationFailed&&
+                    receiver.GetConnectionDiagnostic(id).Phase==P2PService.HostPreparationFailed,
+                    "A previous connection approval hid the preparation failure in diagnostics.");
+                receiver.SendDiagnostic(incoming);
+                Wait(()=>host.ReceivedDiagnostics(sent).Any(report=>report.Phase==P2PService.HostPreparationFailed),
+                    "A manual diagnostic lost the failed preparation stage in transit.");
                 Check(checks,!receiver.HasSyncPreview(incoming)&&!receiver.HasSyncChoice(incoming)&&incoming.PayloadHash==null,
                     "Preparation failure reaches the receiver without a phantom download.");
                 File.WriteAllText(original,"ping");
                 host.RetryPreparation(sent);
                 Wait(()=>receiver.HasSyncPreview(incoming),"Retry did not publish a preview on the original connection.");
+                Wait(()=>host.GetConnectionDiagnostic(id).Phase==P2PService.HostApproved&&
+                    receiver.GetConnectionDiagnostic(id).Phase=="connected","Diagnostics are stale after retry.");
+                Check(checks,sent.Error==null,"Both peers report preparation failure and recovery on the original invitation.");
                 // Leave the receiver connected but do not consume the package until after recovery.
                 lock(incoming)incoming.AutoInstall=false;
                 receiver.ChooseIncoming(incoming,true).GetAwaiter().GetResult();
@@ -534,21 +545,11 @@ internal static class GeneralP2PLifecycleTests {
     static void CleanInvitation(string parent,string helper,List<string> checks){
         string root=Safe.In(parent,"clean");
         Directory.CreateDirectory(root);
-        FixedAsset asset;
-        var catalog=OnlineTests.MakeCatalog(root,out asset);
+        HashSet<string> missing;
+        var catalog=GeneralP2PWanTests.Catalog(root,out missing,null);
         var source=OnlineTests.Fixture(root,"h");
         var target=OnlineTests.Fixture(root,"r");
         var data=Safe.In(root,"rd");
-        var missing=new HashSet<string>();
-        for(int i=0;i<177;i++){
-            string id="fixture-"+i;
-            string path="archive/pc/mod/"+id+".archive";
-            var bytes=Encoding.UTF8.GetBytes("test "+path);
-            var file=new FixedFile{Asset=asset.Id,Entry=path,Path=path,Size=bytes.Length,Sha256=InstalledSnapshot.Hash(bytes)};
-            catalog.Packages.Add(new FixedMod{Id=id,Name=id,Profile="Complementos",Version="1",GameVersion="2.5",
-                Assets=new List<FixedAsset>{asset},Files=new List<FixedFile>{file},Dependencies=new[]{"NightCoop"}});
-            if(i>=174)missing.Add(id);
-        }
         var state=new GeneralModState{Destination=source,TemplateId=GeneralProjectStore.CyberpunkTemplate,
             List=GeneralModLibrary.Seed(catalog,new ModImportItem[0]),SelectedPreset="all",ProjectName="Coop"};
         var preset=GeneralPresetProfiles.Selected(state);

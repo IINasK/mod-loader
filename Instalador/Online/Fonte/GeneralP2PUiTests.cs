@@ -397,6 +397,13 @@ internal static class GeneralP2PUiTests {
                         update();
                         check(active.Visible&&active.Value==17&&active.Caption==(locale=="pt"?"Recebimento do pacote":"Pack download"),
                             "The same bar switches to the actual download progress: "+theme+locale);
+                        views[incoming].Connected=false;views[incoming].Percent=0;update();
+                        check(active.Visible&&active.Value==17&&receiveStatus.Text.Contains(locale=="pt"?"reconectar":"Reconnecting")&&
+                            active.Caption==(locale=="pt"?"Último progresso recebido":"Last download progress"),
+                            "A lost connection keeps the last measurement clearly labeled: "+theme+locale);
+                        views[incoming].Connected=true;views[incoming].Percent=12;update();
+                        check(active.Visible&&active.Value==12&&active.Caption==(locale=="pt"?"Recebimento do pacote":"Pack download"),
+                            "After reconnecting the bar accepts fresh data even if a block was lost: "+theme+locale);
                         incoming.PayloadHash=null;
                         views[incoming].Percent=0;views[incoming].HostScan=null;
                         incoming.SyncMode=1;incoming.SyncProgress=new P2PSyncProgress{Done=2,Total=5,Item="mods/different.txt"};

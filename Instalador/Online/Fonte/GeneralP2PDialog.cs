@@ -655,6 +655,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         readonly TableLayoutPanel progressRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty};
         readonly GeneralProgress progress=new GeneralProgress{Dock=DockStyle.Fill,Margin=Padding.Empty,Name="p2p-progress"};
         bool wasPreparing;
+        int lastDownloadPercent;
         readonly LinkLabel detail=new LinkLabel{
             Dock=DockStyle.Fill,AutoEllipsis=true,Margin=Padding.Empty,UseMnemonic=false,Name="p2p-transfer-status",
             UseCompatibleTextRendering=false,LinkArea=new LinkArea(0,0)
@@ -920,11 +921,15 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             bool showingHost=showPreparation&&!comparingLocal&&(comparison==null||comparison.Indeterminate);
             bool justPrepared=prepared&&wasPreparing&&!session.Completed;
             wasPreparing=showingHost;
+            if(session.Sender||!prepared||session.Completed||session.Phase!=null)lastDownloadPercent=0;
+            else if(view.Connected&&!view.Unavailable&&!session.Paused)lastDownloadPercent=view.Percent;
+            bool showLast=lastDownloadPercent>0&&(!view.Connected||view.Unavailable);
 
             if(entries.Length==0)entries=new[]{new P2PRecipientProgress{
                 Caption=session.Sender?T("Envio do pacote","Pack upload"):
+                    showLast?T("Último progresso recebido","Last download progress"):
                     session.Phase=="retry"?P2PService.PhaseLabel("retry"):T("Recebimento do pacote","Pack download"),
-                Percent=session.Completed||session.Phase!=null?100:view.Percent,
+                Percent=session.Completed||session.Phase!=null?100:showLast?lastDownloadPercent:view.Percent,
                 Finished=session.Completed||session.Phase!=null
             }};
             var activeTransfer=entries.FirstOrDefault(item=>!item.Finished);
