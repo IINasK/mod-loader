@@ -221,6 +221,7 @@ internal static class GeneralP2PLifecycleTests {
             Sync(root,helper,checks);
             CyberpunkSync(root,helper,checks);
             DirtyModsOnly(root,helper,checks);
+            MixedInvitation(root,helper,checks);
             CleanInvitation(root,helper,checks);
             LateConflict(root,helper,checks);
             InterruptedOffer(root,helper,checks);
@@ -473,6 +474,7 @@ internal static class GeneralP2PLifecycleTests {
         var checks=new List<string>();
         string report=Safe.In(root,"resultado-convite.json");
         try{
+            MixedInvitation(root,helper,checks);
             CleanInvitation(root,helper,checks);
             InterruptedOffer(root,helper,checks);
             Safe.WriteJson(report,new{Passed=true,Tests=checks});
@@ -497,7 +499,8 @@ internal static class GeneralP2PLifecycleTests {
             File.WriteAllText(local,"local");
             Wait(()=>incoming.Error!=null&&incoming.Stage==null,"A new local file should require review.");
             Check(checks,incoming.ReceiveOptions.NeedsReview&&!incoming.Completed&&!incoming.SyncBackupAvailable&&
-                File.ReadAllText(local)=="local","A late conflict stops installation without silently creating a backup.");
+                File.ReadAllText(local)=="local","A late conflict stops installation without silently creating a backup. "+
+                (incoming.ReceiveOptions.NeedsReview?"":"Expected review: "+incoming.Error));
             receiver.RetryInstalled(incoming,target,new P2PReceiveOptions{UseHostVersions=true,BackupUpdates=true});
             Wait(()=>{
                 if(incoming.Error!=null||sent.Error!=null)throw new IOException(incoming.Error??sent.Error);
@@ -509,6 +512,52 @@ internal static class GeneralP2PLifecycleTests {
             Check(checks,File.ReadAllText(local)=="local"&&!installer.HasSyncBackup(incoming.ReceiptId),
                 "Restoring the late file consumes its backup.");
         }
+    }
+
+    static void MixedInvitation(string parent,string helper,List<string> checks){
+        string root=Directory.CreateDirectory(Safe.In(parent,"mixed")).FullName;
+        var source=Source(root,"old","old.txt","version 1");
+        var state=source.Item1;
+        foreach(string name in new[]{"good","bad","child","grandchild","busy","local","addon"})
+            state.List.Mods.AddRange(Source(root,name,name+".txt",name,state.Destination,source.Item2).Item1.List.Mods);
+        Action<string,string> require=(child,parentId)=>state.List.Mods.Single(m=>m.Id=="fixture-"+child)
+            .Variants.Single().RequiredMods.Add("fixture-"+parentId);
+        require("child","bad");require("grandchild","child");require("addon","local");
+        File.WriteAllText(Safe.In(state.Destination,"mods/bad.txt"),"damaged");
+        string target=Target(root,"r"),data=Safe.In(root,"data"),busy=Safe.In(target,"mods/local.txt");
+        File.WriteAllText(busy,"preserve");
+        File.WriteAllText(Safe.In(target,"mods/old.txt"),"version 2");
+        using(var receiver=Service(root,"b",data,helper))
+        using(var host=Service(root,"a",source.Item2,helper))
+        using(var hostLock=File.Open(Safe.In(state.Destination,"mods/busy.txt"),FileMode.Open,FileAccess.Read,FileShare.None))
+        using(var receiverLock=File.Open(busy,FileMode.Open,FileAccess.Read,FileShare.None)){
+            host.SetPreparationState(state);
+            var sent=host.BeginDeferred(state,state.List.Mods.Select(m=>m.Id),true,compareBeforePack:true,modsOnly:true);
+            var incoming=receiver.Accept(host.Invitation(sent),target,true);
+            ConnectTo(receiver,host);
+            Wait(()=>{
+                if(sent.Error!=null||incoming.Error!=null)throw new IOException(sent.Error??incoming.Error);
+                return receiver.HasSyncPreview(incoming);
+            },"Mixed preview not received.");
+            receiver.ChooseIncoming(incoming,true,review=>{
+                review.ReceiveOptions=new P2PReceiveOptions{UseHostVersions=true};
+                return new int[0];
+            }).GetAwaiter().GetResult();
+            Wait(()=>{
+                if(incoming.Error!=null||sent.Error!=null)throw new IOException(incoming.Error??sent.Error);
+                return sent.Completed&&incoming.Completed;
+            },"Mixed transfer did not complete.");
+            var installed=new InstalledSnapshotInstaller(target,data,Catalog,true).ReadManifest(incoming.ReceiptId);
+            Check(checks,new HashSet<string>(installed.UnverifiedMods).SetEquals(new[]{"fixture-bad","fixture-busy","fixture-child","fixture-grandchild"}),
+                "The host skips damaged, unreadable and transitively dependent mods.");
+            Check(checks,sent.ReceiverSkippedCount==2&&incoming.SkippedModNames.Length==6&&installed.List.Mods.Count==2&&
+                installed.Project.Mods.Count==8&&state.List.Mods.Count==8&&!incoming.SyncBackupAvailable,
+                "Both peers report partial sync. The catalog is complete and backup remains opt-in.");
+            Check(checks,File.ReadAllText(Safe.In(target,"mods/old.txt"))=="version 1"&&
+                File.ReadAllText(Safe.In(target,"mods/good.txt"))=="good"&&Directory.GetFiles(Safe.In(target,"mods")).Length==3,
+                "The verified older version replaces the newer one and the independent mod is installed.");
+        }
+        Check(checks,File.ReadAllText(busy)=="preserve","The receiver's locked file was preserved.");
     }
 
     static void InterruptedOffer(string parent,string helper,List<string> checks){
@@ -599,6 +648,19 @@ internal static class GeneralP2PLifecycleTests {
         using(var host=Service(root,"sh",Safe.In(root,"hd"),helper,catalog:catalog))
         using(var receiver=Service(root,"sr",data,helper,catalog:catalog)){
             host.SetPreparationState(state);
+            var corruptFile=catalog.Packages.Single(m=>m.Id=="fixture-1").Files.Single();
+            string damaged=Safe.In(source,corruptFile.Path);
+            var original=File.ReadAllBytes(damaged);
+            try{
+                File.WriteAllText(damaged,"damaged");
+                var reviewSession=new P2PSession{ModsOnly=true};
+                var mixed=host.InspectForTransfer(reviewSession,review=>InstalledSnapshot.Inspect(state,originalIds,
+                    catalog,Safe.In(root,"hd"),false,true,skipProblem:review,requireInstalledDependencies:true));
+                mixed.ModsOnly=true;
+                InstalledSnapshot.Validate(mixed,catalog);
+                Check(checks,mixed.List.Mods.Count==175&&mixed.UnverifiedMods.SequenceEqual(new[]{"fixture-1"})&&
+                    mixed.Project.Mods.Count==179,"A corrupt official mod is distinguished from three absent entries without blocking the other 175.");
+            }finally{File.WriteAllBytes(damaged,original);}
             receiver.RegisterProject=session=>{saved.CreateReceived(session,data,catalog);return true;};
             receiver.ChooseVersion=diff=>{throw new IOException("Unexpected version prompt");};
             receiver.ChooseUpdates=count=>{throw new IOException("Unexpected backup prompt");};

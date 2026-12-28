@@ -11,6 +11,7 @@ public sealed class InstalledSnapshotManifest {
     public int Schema=1;
     public int HostConfigProtocol;
     public bool ModsOnly;
+    public string[] UnverifiedMods;
     internal bool RequiresMirror { get { return TemplateId==GeneralProjectStore.CyberpunkTemplate&&!ModsOnly; } }
     public string Name,Game,GameFileVersion,TemplateId,ProjectName,BodyChoice;
     public bool TemplateSubset;
@@ -274,9 +275,16 @@ public static partial class InstalledSnapshot {
             }while(omitted>0);
         }
         if(verifiedMods!=null){
+            // A linked dependency can itself be a fixed recipe. Close the graph
+            // again after pruning missing generic dependencies.
+            var removedIds=new HashSet<string>(verifiedMods.Select(mod=>mod.Id),StringComparer.Ordinal);
+            removedIds.ExceptWith(list.Mods.Select(mod=>mod.Id));
+            if(removedIds.Count>0)SkipMods(manifest,catalog,removedIds);
             var retained=new HashSet<string>(list.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
-            var missing=verifiedMods.Where(mod=>!retained.Contains(mod.Id)).Select(mod=>mod.Name).ToArray();
-            if(missing.Length>0)throw new IOException(GeneralStyle.T("Dependências ausentes para: ","Missing dependencies for: ")+String.Join(", ",missing));
+            foreach(var mod in verifiedMods.Where(item=>!retained.Contains(item.Id))){
+                string reason=GeneralStyle.T("Dependência ausente ou não verificada.","Missing or unverified dependency.");
+                if(skipProblem==null||!skipProblem(mod.Id,mod.Name,reason))throw new IOException(mod.Name+": "+reason);
+            }
         }
         list.Categories=state.List.Categories.Concat(list.Mods.Where(m=>!String.IsNullOrWhiteSpace(m.Category)).Select(m=>m.Category)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         foreach(string category in list.Categories) {string description;if(state.List.CategoryDescriptions.TryGetValue(category,out description))list.CategoryDescriptions[category]=description;}
@@ -497,6 +505,13 @@ public static partial class InstalledSnapshot {
         if(manual!=null&&(manual.Count>ids.Count||manual.Distinct(StringComparer.Ordinal).Count()!=manual.Count||manual.Any(id=>!ids.Contains(id))))
             throw new IOException("Preferências de atualização fora dos mods do pacote.");
         var projectManual=manifest.ProjectManualUpdateMods;
+        if(manifest.UnverifiedMods!=null){
+            var excluded=manifest.UnverifiedMods;
+            if(!manifest.ModsOnly||manifest.Project==null||manifest.Project.Mods==null||excluded.Length>1000||
+                excluded.Distinct(StringComparer.Ordinal).Count()!=excluded.Length||
+                excluded.Any(id=>String.IsNullOrEmpty(id)||ids.Contains(id)||!manifest.Project.Mods.Any(m=>m!=null&&m.Id==id)))
+                throw new IOException("Lista inválida de mods não verificados.");
+        }
         if(projectManual!=null){
             if(!manifest.ModsOnly||manifest.Project==null||manifest.Project.Mods==null||manifest.Project.Mods.Any(mod=>mod==null))
                 throw new IOException("Preferências de atualização inválidas no projeto recebido.");

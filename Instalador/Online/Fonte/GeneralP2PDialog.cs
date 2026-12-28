@@ -68,7 +68,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 try{
                     bool official=session.OfferSource!=null&&session.OfferSource.TemplateId==GeneralProjectStore.CyberpunkTemplate;
                     bool allowPartial=!official&&!session.ModsOnly;
-                    using(var dialog=CreateConnectionPrompt(owner,session.Name,allowPartial)){
+                    using(var dialog=CreateConnectionPrompt(owner,session.Name,allowPartial,session.ModsOnly)){
                         service.Notify();
                         bool accepted=dialog.ShowDialog(owner)==DialogResult.Yes;
                         if(accepted){
@@ -85,9 +85,10 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         return decision.Task;
     }
 
-    internal static GeneralDialog CreateConnectionPrompt(Control owner,string packName,bool allowPartial=false){
+    internal static GeneralDialog CreateConnectionPrompt(Control owner,string packName,bool allowPartial=false,bool modsOnly=false){
         var dialog=GeneralDialog.CreateMessage(owner,
-            packName+"\r\n\r\n"+T("Seu amigo quer receber este pacote.","Your friend wants to receive this pack."),
+            packName+"\r\n\r\n"+T("Seu amigo quer receber este pacote.","Your friend wants to receive this pack.")+
+                (modsOnly?"\r\n"+T("Mods com falha e seus dependentes ficarão fora do envio.","Failed mods and their dependents will be omitted."):""),
             T("Conexão solicitada","Connection requested"),MessageBoxButtons.YesNo,signal:false,
             remember:allowPartial?(Action<bool>)(value=>{}):null,rememberLabel:T("Se houver falhas, enviar só os mods verificados","If verification fails, send only verified mods"),
             yesLabel:T("Aceitar","Accept"),noLabel:T("Recusar","Decline"),modNames:new[]{packName});
@@ -474,6 +475,8 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             summary+=String.Format(T("\r\n{0} mods a instalar · {1} diferentes · {2} iguais","\r\n{0} mods to install · {1} different · {2} matching"),
                 comparison.Missing.Length,comparison.Different.Length,comparison.Matching);
         }
+        if(comparison.Unverified>0)
+            summary+="\r\n"+String.Format(T("Fora do envio por falha ou dependência: {0}","Skipped due to a failure or dependency: {0}"),comparison.Unverified);
         if(comparison.GeneratedConfigs!=null&&comparison.GeneratedConfigs.Length>0){
             summary+=String.Format(T("\r\nConfigurações do anfitrião ({0})","\r\nHost settings ({0})"),comparison.GeneratedConfigs.Length)
                 +"\r\n"+String.Join("\r\n",comparison.GeneratedConfigs);
@@ -719,7 +722,12 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             this.owner=owner;this.session=session;
             detail.LinkColor=detail.VisitedLinkColor=GeneralStyle.Accent;
             detail.ActiveLinkColor=GeneralStyle.Foreground;
-            detail.LinkClicked+=(s,e)=>owner.ShowSyncDifferences(session);
+            detail.LinkClicked+=(s,e)=>{
+                if(Equals(e.Link.LinkData,"skipped"))
+                    GeneralDialog.Message(owner,String.Join(Environment.NewLine,session.SkippedModNames??new string[0]),
+                        T("Mods ignorados nesta transferência","Mods skipped in this transfer"),MessageBoxButtons.OK);
+                else owner.ShowSyncDifferences(session);
+            };
             Frame.Padding=new Padding(16,12,16,12);Frame.AccessibleName=session.ToString();
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             foreach(int height in new[]{28,0,44,0,0})layout.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
@@ -869,7 +877,9 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 (!awaiting||session.SyncMode!=0||!preview&&(view.Accepted||view.HostDecision==P2PService.HostApproved));
 
             bool syncDifferences=session.SyncLocalExtrasKept>0||session.SyncHostFilesDifferent>0;
-            bool ready=!session.Sender&&session.Completed&&session.ListImported&&session.ProjectError==null&&(session.ModsOnly||session.ModsOutsidePack==0)&&!syncDifferences&&!session.SyncBackupRestored;
+            int omitted=(session.SkippedModNames??new string[0]).Length;
+            bool incomplete=session.ModsOnly&&(omitted>0||session.ReceiverSkippedCount>0);
+            bool ready=!incomplete&&!session.Sender&&session.Completed&&session.ListImported&&session.ProjectError==null&&(session.ModsOnly||session.ModsOutsidePack==0)&&!syncDifferences&&!session.SyncBackupRestored;
             string installedMessage=session.ModsOnly?T("Mods conferidos. Projeto salvo.","Mods verified. Project saved."):InstalledMessage;
             if(session.ModsOnly&&session.ModsOutsidePack>0)
                 installedMessage+=String.Format(T(" Itens só no catálogo: {0}."," Catalog-only items: {0}."),session.ModsOutsidePack);
@@ -930,12 +940,25 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             else if(message.Length==0&&!session.CompareBeforePack&&!prepared)message=T("Convite antigo. Gere um novo convite para escolher como receber.","Older invitation. Create a new invitation to choose how to receive.");
             else if(message.Length==0&&view.RemotePaused)message=T("Pausado pelo amigo","Paused by friend");
             else if(message.Length==0&&!view.Connected&&view.Recipients.Length==0)message=T("Aguardando conexão","Waiting for connection");
+            string skippedLink=null;
+            if(incomplete&&session.Completed&&discarded==0&&session.Error==null&&session.ProjectError==null&&!session.SyncBackupRestored){
+                message=T("Sincronização parcial","Partial sync");
+                if(omitted>0){
+                    skippedLink=String.Format(T("Ver mods ignorados ({0})","View skipped mods ({0})"),omitted);
+                    message+=" · "+skippedLink;
+                }
+                if(session.Sender&&session.ReceiverSkippedCount>0)
+                    message+=String.Format(T(" · Ignorados no receptor ({0})"," · Skipped by receiver ({0})"),session.ReceiverSkippedCount);
+                if(syncDifferences)message+=" · "+differencesLink;
+            }
             var receivedConfigs=session.ReceivedGeneratedConfigs??new string[0];
             if(receivedConfigs.Length>0)message+=" · "+String.Format(T("{0} configurações geradas no pacote","{0} generated settings in the pack"),receivedConfigs.Length);
             if(detail.Text!=message){
                 detail.Text=message;
                 int linkStart=message.LastIndexOf(differencesLink,StringComparison.Ordinal);
-                detail.LinkArea=linkStart<0?new LinkArea(0,0):new LinkArea(linkStart,differencesLink.Length);
+                detail.Links.Clear();
+                if(skippedLink!=null)detail.Links.Add(message.IndexOf(skippedLink,StringComparison.Ordinal),skippedLink.Length,"skipped");
+                if(linkStart>=0)detail.Links.Add(linkStart,differencesLink.Length);
             }
             detail.ForeColor=session.Error!=null||session.ProjectError!=null||view.Unavailable?GeneralStyle.Danger
                 :ready?(GeneralStyle.Dark?Color.PaleGreen:Color.DarkGreen):GeneralStyle.Foreground;

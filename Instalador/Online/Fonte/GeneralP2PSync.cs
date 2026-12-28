@@ -23,7 +23,7 @@ internal sealed class P2PSyncComparison {
     internal P2PSyncExtra[] Extras=new P2PSyncExtra[0];
     internal string[] HostOutsideDifferences=new string[0];
     internal HashSet<string> HostOutsideMissing=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    internal int Matching, Unavailable;
+    internal int Matching, Unavailable, Unverified;
 }
 
 internal sealed class P2PSyncDifference {
@@ -356,6 +356,7 @@ internal sealed partial class P2PService {
         comparison.LocalOnly=localOnly.ToArray();
         comparison.Matching=preview.List.Mods.Count-absentNames.Count-differentNames.Count;
         comparison.Unavailable=InstalledSnapshot.CountOutsidePack(preview);
+        comparison.Unverified=(preview.UnverifiedMods??new string[0]).Length;
         return comparison;
     }
 
@@ -467,6 +468,7 @@ internal sealed partial class P2PService {
             throw new IOException(GeneralStyle.T("O projeto recebido ou seus presets diferem da prévia confirmada.",
                 "The received project or its presets differ from the approved preview."));
         if(Safe.Json.Serialize(preview.List)!=Safe.Json.Serialize(installed.List)||
+            !(preview.UnverifiedMods??new string[0]).SequenceEqual(installed.UnverifiedMods??new string[0])||
             !(preview.ManualUpdateMods??new List<string>()).SequenceEqual(installed.ManualUpdateMods??new List<string>())||
             !(preview.ProjectManualUpdateMods??new List<string>()).SequenceEqual(installed.ProjectManualUpdateMods??new List<string>()))
             throw new IOException(GeneralStyle.T("Os mods recebidos não correspondem à seleção do anfitrião.","Received mods do not match the host's selection."));
@@ -477,9 +479,14 @@ internal sealed partial class P2PService {
             throw new IOException(GeneralStyle.T("A lista dos arquivos recebidos diverge da conferência inicial.","The received file list differs from the initial comparison."));
     }
 
-    internal void VerifyReceivedFiles(P2PSession session,InstalledSnapshotManifest installed,Action checkpoint){
+    internal void VerifyReceivedFiles(P2PSession session,InstalledSnapshotManifest installed,Action checkpoint,string[] skipped=null){
         if(!session.ModsOnly&&!installed.RequiresMirror&&(session.ReceiveOptions==null||!session.ReceiveOptions.Exact))return;
         var preview=session.ModsOnly?ReadModsOnlyPreview(session):ReadExactPreview(session);
+        if(session.ModsOnly&&skipped!=null&&skipped.Length>0){
+            var excluded=InstalledSnapshot.SkipMods(preview,installedCatalog,new HashSet<string>(skipped,StringComparer.Ordinal),true);
+            if(excluded.Count!=skipped.Length||preview.List.Mods.Count==0)
+                throw new IOException("A lista de mods ignorados não corresponde ao recibo local.");
+        }
         VerifyExactContents(preview,installed);
         if(!session.ModsOnly)VerifyOutsideFiles(session,preview,null,checkpoint);
         var matches=SnapshotVerification.Map(preview.Files,(file,poll)=>MatchesPreviewFile(session.Destination,file,poll),checkpoint);

@@ -34,6 +34,8 @@ internal sealed class P2PRecipientProgress {
 
 internal sealed partial class P2PService {
     sealed class InstallNotice {
+        public int LocalSkipped;
+        public string LocalSkippedTag;
         public string Phase, Hash, Tag, ProgressTag, GeneratedConfigTag, ConfigPreviewTag, ModsOnlyTag;
         public bool Writing;
         public int Done, Total;
@@ -158,6 +160,10 @@ internal sealed partial class P2PService {
         var notice=new InstallNotice{Phase=phase,Hash=hash,Tag=NoticeTag(session,Engine.Device,phase,hash),
             GeneratedConfigTag=GeneratedConfigTag(session,Engine.Device),ConfigPreviewTag=ConfigPreviewTag(session,Engine.Device),
             ModsOnlyTag=ModsOnlyTag(session,Engine.Device)};
+        if(phase=="installed"&&session.ModsOnly&&session.ReceiverSkippedCount>0){
+            notice.LocalSkipped=session.ReceiverSkippedCount;
+            notice.LocalSkippedTag=SkippedTag(session,Engine.Device,notice);
+        }
         var progress=session.InstallProgress;
         if(session.Phase=="installing"&&progress!=null&&progress.Total>0){
             notice.Writing=progress.Writing;
@@ -187,6 +193,10 @@ internal sealed partial class P2PService {
 
     string ConfigPreviewTag(P2PSession session,string device){
         return ReadyTag(session.Hash,session.Id+"\n"+device+"\nhost-config-preview-v2",EmptyHash,0);
+    }
+
+    string SkippedTag(P2PSession session,string device,InstallNotice notice){
+        return ReadyTag(session.Hash,session.Id+"\ninstalled-skipped\n"+device,notice.Hash,notice.LocalSkipped);
     }
 
     string ModsOnlyTag(P2PSession session,string device){
@@ -257,6 +267,9 @@ internal sealed partial class P2PService {
                 notice.Done>=0&&notice.Done<=notice.Total&&SameNoticeTag(InstallProgressTag(session,recipient.Device,notice),notice.ProgressTag)
                 ?new P2PInstallProgress(notice.Writing,notice.Done,notice.Total,null):null;
             if(recipient.Phase!=notice.Phase){
+                if(session.ModsOnly&&notice.Phase=="installed"&&notice.LocalSkipped>0&&notice.LocalSkipped<=1000&&
+                    SameNoticeTag(SkippedTag(session,recipient.Device,notice),notice.LocalSkippedTag))
+                    session.ReceiverSkippedCount=notice.LocalSkipped;
                 recipient.Phase=notice.Phase;
                 Save();
                 if(notice.Phase=="installed")Notify(true);
@@ -514,10 +527,18 @@ internal sealed partial class P2PService {
                         previous.SyncBackupAvailable=installer.HasSyncBackup(previous.ReceiptId);
                 }
                 var manifest=installer.ReadManifest(session.ReceiptId);
-                if(installer.ReadSkippedDestinations(session.ReceiptId).Length==0)
+                var skipped=session.ModsOnly?installer.ReadLocalUnavailable(session.ReceiptId):installer.ReadSkippedDestinations(session.ReceiptId);
+                if(skipped.Length==0)
                     ApplyApprovedSyncCleanup(session,manifest);
                 else session.SyncCleanup=null;
-                VerifyReceivedFiles(session,manifest,checkpoint);
+                VerifyReceivedFiles(session,manifest,checkpoint,skipped);
+                if(session.ModsOnly){
+                    session.ReceiverSkippedCount=skipped.Length;
+                    var ids=new HashSet<string>(manifest.UnverifiedMods??new string[0],StringComparer.Ordinal);
+                    ids.UnionWith(skipped);
+                    session.SkippedVerificationMods=ids.ToArray();
+                    session.SkippedModNames=(manifest.Project??manifest.List).Mods.Where(mod=>ids.Contains(mod.Id)).Select(mod=>mod.Name).ToArray();
+                }
                 RecordRemainingNightCoopExtras(session,manifest,checkpoint);
                 session.ModsOutsidePack=InstalledSnapshot.CountOutsidePack(manifest);
                 session.ReceivedGeneratedConfigs=manifest.Files.Where(file=>file.Generated).Select(file=>file.Path).ToArray();

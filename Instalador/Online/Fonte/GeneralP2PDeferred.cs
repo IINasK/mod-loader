@@ -158,8 +158,20 @@ internal sealed partial class P2PService {
             failures.Add(new P2PVerificationFailure(id,name,message));
             return true;
         });
-        if(session.ModsOnly&&failures.Count>0)
-            throw new InstalledSnapshotReviewException(failures.Select(item=>item.Name+": "+item.Message).ToArray());
+        if(session.ModsOnly){
+            // Skip only in this transfer. Never change the game or the saved preset.
+            foreach(var failure in failures)OnlineDiagnostics.Record("p2p.verify.skipped",failure.Id,failure.Message);
+            if(manifest.List.Mods.Count==0){
+                if(failures.Count>0)throw new InstalledSnapshotReviewException(failures.Select(item=>item.Name+": "+item.Message).ToArray());
+                throw new IOException(GeneralStyle.T("Nenhum mod instalado passou na conferência.","No installed mod passed verification."));
+            }
+            var ids=new HashSet<string>(manifest.Project.Mods.Select(m=>m.Id),StringComparer.Ordinal);
+            session.SkippedVerificationMods=failures.Select(item=>item.Id).Where(ids.Contains).Distinct(StringComparer.Ordinal).ToArray();
+            session.SkippedModNames=failures.Select(item=>item.Name).ToArray();
+            manifest.UnverifiedMods=session.SkippedVerificationMods.Length==0?null:session.SkippedVerificationMods;
+            Save();
+            return manifest;
+        }
         if(!session.ModsOnly&&manifest.RequiresMirror){
             var profile=manifest.Project.Presets.FirstOrDefault(preset=>preset.Id==session.ExportPreset)
                 ??manifest.Project.Presets.FirstOrDefault();

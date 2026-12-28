@@ -15,6 +15,7 @@ public sealed partial class InstalledSnapshotInstaller {
     public sealed class Receipt {
         public string Id, Root, Status, PackageHash;
         public List<string> SkippedDestinations = new List<string>();
+        public string[] LocalUnavailable;
         public bool Recoverable, ManualCapture, SyncBackup, SyncBackupRestored;
         public bool ManagedSyncBackup;
         public string[] ReplacedSyncBackups;
@@ -70,26 +71,32 @@ public sealed partial class InstalledSnapshotInstaller {
             var approvedOutputs=ApprovedOutputs(manifest,approvedGeneratedConfigs,receivingP2P);
             if(!allowReuse&&manifest.Files.Any(file=>file.ReuseLocal))throw new IOException("O recebimento não autorizou reutilizar arquivos locais.");
             using (AcquireLock(manifest.Game)) {
-                if(manifest.Schema<2)ValidateEnvironment(manifest);
+                bool isolateMods=receivingP2P&&modsOnlyPreview!=null;
+                if(manifest.Schema<2&&!isolateMods)ValidateEnvironment(manifest);
                 else Closed(manifest.Game);
                 var receipts = AllReceipts().ToList();
                 var pending=receipts.Where(r=>r.Status=="preparing"||r.Status=="installing").ToList();
                 if(pending.Count!=0){
                     if(pending.Count!=1||!pending[0].Recoverable||!(pending[0].PackageHash==null?SameManifest(pending[0].Manifest,manifest):pending[0].PackageHash==expectedHash))throw new IOException("Há outra instalação interrompida nesta pasta. Preserve os recibos e restaure a operação antes de continuar.");
                     if(requireAll)RequireAllDestinations(pending[0].SkippedDestinations);
-                    if(manifest.Schema>=2)ValidateEnvironment(pending[0].Manifest);
+                    if(manifest.Schema>=2||isolateMods)ValidateEnvironment(pending[0].Manifest);
                     if(transaction!=null)transaction(pending[0].Id);
                     if(pending[0].Manifest.Schema>=2)
                         GeneralInstallRoutes.CheckFolders(destination,pending[0].Manifest.List.Mods.SelectMany(mod=>mod.Variants.Single().InstallRoutes));
                     return Resume(pending[0],report,checkpoint,progress);
                 }
                 var skippedDestinations=InstalledSnapshot.SkipMissingDestinations(manifest,catalog,destination,approveUserFolders);
-                if(manifest.Schema>=2){
+                var unavailable=isolateMods?ExcludeUnavailable(manifest,receipts,checkpoint):new string[0];
+                if(isolateMods){
+                    RequireAllDestinations(skippedDestinations);
+                    ValidateEnvironment(manifest);
+                }else if(manifest.Schema>=2){
                     skippedDestinations.AddRange(SkipIncompatibleMods(manifest,chooseVersion));
                     if(requireAll)RequireAllDestinations(skippedDestinations);
                     ValidateEnvironment(manifest);
                 }
                 var complete=receipts.FirstOrDefault(r=>r.Status=="installed"&&r.ActiveOwners.Count==WorkKeys(manifest).Count()&&
+                    (r.LocalUnavailable??new string[0]).SequenceEqual(unavailable)&&
                     SameManifest(r.Manifest,manifest)&&r.Files.All(file=>{
                         InstalledSnapshotFile reviewed;
                         return (!approvedOutputs.TryGetValue(file.Path,out reviewed)||file.After==reviewed.Sha256)&&Matches(file);
@@ -125,7 +132,8 @@ public sealed partial class InstalledSnapshotInstaller {
                     .ToLookup(x => x.File.Path, StringComparer.OrdinalIgnoreCase);
                 var receipt = new Receipt {
                     Id = Guid.NewGuid().ToString("N"), Root = destination, Status = "preparing", Manifest = manifest, Recoverable=true,
-                    ActiveOwners = WorkKeys(manifest).ToList(), PackageHash=manifest.Schema>=2?expectedHash:null, SkippedDestinations=skippedDestinations
+                    ActiveOwners = WorkKeys(manifest).ToList(), PackageHash=manifest.Schema>=2||unavailable.Length>0?expectedHash:null,
+                    SkippedDestinations=skippedDestinations, LocalUnavailable=unavailable
                 };
                 string stage = Safe.In(destination, ".mod-loader-snapshot-" + receipt.Id);
                 var directories = new List<string>();
@@ -344,18 +352,67 @@ public sealed partial class InstalledSnapshotInstaller {
         return InstalledSnapshot.SkipMods(manifest,catalog,skipped);
     }
 
-    Dictionary<string,string> ConfirmVersions(InstalledSnapshotManifest manifest,Func<ModVersionDifference,bool> choose,
-        List<Receipt> receipts,List<string> skippedMods,Func<int,bool?> chooseUpdates,HashSet<string> skipBackup,bool requireExact,IEnumerable<OwnedChange> exactCleanup){
+    // Only filter local conflicts before staging. A bad archive, unsafe path or
+    // failure after staging must still abort the transaction.
+    string[] ExcludeUnavailable(InstalledSnapshotManifest manifest,List<Receipt> receipts,Action checkpoint){
+        var blocked=new HashSet<string>(StringComparer.Ordinal);
+        if(manifest.Game=="cyberpunk2077"){
+            foreach(var mod in manifest.List.Mods){
+                var recipe=mod.Variants.Single().CyberpunkId;
+                if(recipe!=null&&FixedData.Incompatibility(catalog.Packages.Single(item=>item.Id==recipe),destination)!=null)
+                    blocked.Add(mod.Id);
+            }
+        }
+        foreach(var file in manifest.Files){
+            if(checkpoint!=null)checkpoint();
+            string path=Target(file.Path);
+            bool unavailable=Directory.Exists(path);
+            if(File.Exists(path)){
+                try{
+                    using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+                        bool immutable=IsImmutable(file.Path);
+                        bool readOnly=(File.GetAttributes(path)&FileAttributes.ReadOnly)!=0;
+                        if(immutable||readOnly){
+                            string hash=HashOrNull(path);
+                            unavailable=hash!=file.Sha256&&(readOnly||!NightCoopRelease.AllowsUpgrade(file,hash,catalog));
+                        }
+                    }
+                }catch(UnauthorizedAccessException){unavailable=true;}
+                catch(IOException ex){
+                    int code=ex.HResult&65535;
+                    if(code!=32&&code!=33)throw;
+                    unavailable=true;
+                }
+            }
+            if(unavailable)blocked.UnionWith(file.Owners.Select(owner=>owner.Split('/')[0]));
+        }
+        var obsolete=ObsoleteFiles(manifest,receipts,false,null);
+        blocked.UnionWith(obsolete.Select(group=>group.Key));
+        if(blocked.Count==0)return new string[0];
+        var excluded=InstalledSnapshot.SkipMods(manifest,catalog,blocked,true);
+        if(manifest.List.Mods.Count==0)
+            throw new IOException(GeneralStyle.T("Nenhum mod pode ser instalado. Verifique os arquivos locais. ","No mod can be installed. Check local files. ")+
+                String.Join(", ",obsolete.SelectMany(group=>group).Take(3)));
+        InstalledSnapshot.Validate(manifest,catalog);
+        return excluded.ToArray();
+    }
+
+    ILookup<string,string> ObsoleteFiles(InstalledSnapshotManifest manifest,List<Receipt> receipts,bool requireExact,IEnumerable<OwnedChange> exactCleanup){
         var ids=new HashSet<string>(manifest.List.Mods.Select(m=>m.Id),StringComparer.Ordinal);
         var paths=new HashSet<string>(manifest.Files.Where(f=>f.Kind=="file").Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
         if(requireExact&&exactCleanup!=null){
             foreach(var item in exactCleanup)
                 if(FixedData.HashValid(item.Before)&&!IsImmutable(item.Path)&&HashOrNull(Target(item.Path))==item.Before)paths.Add(item.Path);
         }
-        var obsolete=receipts.Where(r=>r.Status=="installed").SelectMany(r=>r.Manifest.Files
+        return receipts.Where(r=>r.Status=="installed").SelectMany(r=>r.Manifest.Files
             .Where(f=>f.Kind=="file"&&!paths.Contains(f.Path)&&(File.Exists(Target(f.Path))||Directory.Exists(Target(f.Path))))
             .SelectMany(f=>f.Owners.Where(o=>r.ActiveOwners.Contains(o)).Select(o=>new{Id=o.Split('/')[0],f.Path})))
             .Where(item=>ids.Contains(item.Id)).ToLookup(item=>item.Id,item=>item.Path,StringComparer.Ordinal);
+    }
+
+    Dictionary<string,string> ConfirmVersions(InstalledSnapshotManifest manifest,Func<ModVersionDifference,bool> choose,
+        List<Receipt> receipts,List<string> skippedMods,Func<int,bool?> chooseUpdates,HashSet<string> skipBackup,bool requireExact,IEnumerable<OwnedChange> exactCleanup){
+        var obsolete=ObsoleteFiles(manifest,receipts,requireExact,exactCleanup);
         var stock = manifest.List.Mods.SelectMany(mod => mod.Variants)
             .FirstOrDefault(variant => variant.CyberpunkId == EquipmentExOptions.ModId && variant.CyberpunkVariant == EquipmentExOptions.StockId);
         if (stock != null) {
@@ -1022,6 +1079,12 @@ public sealed partial class InstalledSnapshotInstaller {
     internal string[] ReadSkippedDestinations(string id) {
         var receipt=Read(id);
         return receipt==null?new string[0]:receipt.SkippedDestinations.ToArray();
+    }
+
+    internal string[] ReadLocalUnavailable(string id){
+        var receipt=Read(id);
+        if(receipt==null)throw new IOException("Recibo da instalação não encontrado.");
+        return receipt.LocalUnavailable??new string[0];
     }
     static string HashOrNull(string path) { Safe.NoLinks(path); return File.Exists(path) ? Safe.Hash(path) : null; }
     static string Fingerprint(string value) { using (var sha = SHA256.Create()) return Safe.Hex(sha.ComputeHash(Encoding.UTF8.GetBytes(value))).Substring(0, 32); }

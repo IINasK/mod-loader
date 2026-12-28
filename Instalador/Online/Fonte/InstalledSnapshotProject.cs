@@ -27,12 +27,19 @@ public static partial class InstalledSnapshot {
         return SkipMods(manifest,catalog,unavailable);
     }
 
-    internal static List<string> SkipMods(InstalledSnapshotManifest manifest,FixedCatalog catalog,HashSet<string> unavailable){
+    internal static List<string> SkipMods(InstalledSnapshotManifest manifest,FixedCatalog catalog,HashSet<string> unavailable,bool protectSharedFiles=false){
         if(unavailable.Count==0)return new List<string>();
         var catalogOwnership=manifest.Game=="cyberpunk2077"?new SnapshotCatalogOwnership(catalog):null;
         bool changed;
         do{
             changed=false;
+            if(protectSharedFiles){
+                foreach(var file in manifest.Files.Where(f=>f.Owners.Count>1)){
+                    var owners=file.Owners.Select(owner=>owner.Split('/')[0]).ToArray();
+                    if(owners.Any(unavailable.Contains))
+                        foreach(string id in owners)changed|=unavailable.Add(id);
+                }
+            }
             var availableRecipes=new HashSet<string>(manifest.List.Mods.Where(mod=>!unavailable.Contains(mod.Id))
                 .Select(mod=>catalogOwnership==null?null:catalogOwnership.RecipeId(mod,mod.Variants.Single())).Where(id=>id!=null),StringComparer.Ordinal);
             foreach(var mod in manifest.List.Mods.Where(mod=>!unavailable.Contains(mod.Id))){
