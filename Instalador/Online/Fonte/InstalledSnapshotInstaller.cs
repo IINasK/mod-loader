@@ -17,7 +17,7 @@ public sealed partial class InstalledSnapshotInstaller {
         public List<string> SkippedDestinations = new List<string>();
         public string[] LocalUnavailable;
         public bool Recoverable, ManualCapture, SyncBackup, SyncBackupRestored;
-        public bool ManagedSyncBackup;
+        public bool ManagedSyncBackup, RestorePending;
         public string[] ReplacedSyncBackups;
         public InstalledSnapshotManifest Manifest;
         public List<string> ActiveOwners = new List<string>();
@@ -52,7 +52,7 @@ public sealed partial class InstalledSnapshotInstaller {
         records = Safe.In(this.appData, "Snapshots/" + Fingerprint(this.destination.ToUpperInvariant()));
     }
 
-    public string Install(string zipPath, string expectedHash, Action<string> report, int failAfter = -1, Func<ModVersionDifference,bool> chooseVersion = null, Action<string> transaction = null, Action checkpoint = null, Action<P2PInstallProgress> progress = null, bool allowReuse = false, Func<string[],bool> approveUserFolders = null,Func<int,bool?> chooseUpdates=null,bool requireExact=false,IEnumerable<OwnedChange> exactCleanup=null,InstalledSnapshotManifest exactPreview=null,bool receivingP2P=false,IEnumerable<InstalledSnapshotFile> approvedGeneratedConfigs=null,InstalledSnapshotManifest modsOnlyPreview=null,bool? syncBackup=null) {
+    public string Install(string zipPath, string expectedHash, Action<string> report, int failAfter = -1, Func<ModVersionDifference,bool> chooseVersion = null, Action<string> transaction = null, Action checkpoint = null, Action<P2PInstallProgress> progress = null, bool allowReuse = false, Func<string[],bool> approveUserFolders = null,Func<int,bool?> chooseUpdates=null,bool requireExact=false,IEnumerable<OwnedChange> exactCleanup=null,InstalledSnapshotManifest exactPreview=null,bool receivingP2P=false,IEnumerable<InstalledSnapshotFile> approvedGeneratedConfigs=null,InstalledSnapshotManifest modsOnlyPreview=null,bool? syncBackup=null,string previousTransaction=null) {
         // The archive is leased throughout verification and copying; no archive is kept in the receipt store.
         zipPath = Path.GetFullPath(zipPath); Safe.NoLinks(zipPath);
         using (var source = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
@@ -75,6 +75,13 @@ public sealed partial class InstalledSnapshotInstaller {
                 if(manifest.Schema<2&&!isolateMods)ValidateEnvironment(manifest);
                 else Closed(manifest.Game);
                 var receipts = AllReceipts().ToList();
+                if(receipts.Any(r=>r.RestorePending))
+                    throw new IOException("Conclua a restauração do backup interrompida antes de instalar outro pacote.");
+                // The transport persists its transaction ID before extraction.
+                // No game write can precede the durable installation plan.
+                if(receivingP2P&&previousTransaction!=null&&Read(previousTransaction)==null){
+                    CleanUncommittedExtraction(previousTransaction);
+                }
                 var pending=receipts.Where(r=>r.Status=="preparing"||r.Status=="installing").ToList();
                 if(pending.Count!=0){
                     if(pending.Count!=1||!pending[0].Recoverable||!(pending[0].PackageHash==null?SameManifest(pending[0].Manifest,manifest):pending[0].PackageHash==expectedHash))throw new IOException("Há outra instalação interrompida nesta pasta. Preserve os recibos e restaure a operação antes de continuar.");
@@ -196,7 +203,13 @@ public sealed partial class InstalledSnapshotInstaller {
                         keepStage=true;
                         throw;
                     } catch {
+                        // The last durable state is still installing, even if
+                        // persisting the commit itself failed. Keep recovery
+                        // material until the reversal is durable as well.
+                        receipt.Status="installing";
+                        keepStage=true;
                         Rollback(receipt, writtenPaths, stage);
+                        keepStage=false;
                         foreach (string directory in directories.AsEnumerable().Reverse()) TryCleanup(() => DeleteEmpty(directory));
                         throw;
                     }
@@ -309,6 +322,7 @@ public sealed partial class InstalledSnapshotInstaller {
             lock(state) {
                 if(needsWrite&&writtenPaths!=null)writtenPaths.Add(change.Path);
                 change.Applied=true;
+                change.Reverted=false;
                 if(needsWrite&&failAfter>=0&&++written>=failAfter)throw new IOException("Falha de teste após a cópia.");
                 if(needsWrite||resume)Report(report,(resume?"Retomado: ":"Instalado: ")+change.Path);
                 if(progress!=null)progress(new P2PInstallProgress(true,++processed,total,change.Path));
@@ -609,12 +623,22 @@ public sealed partial class InstalledSnapshotInstaller {
         return receipt.Id;
     }
 
+    void CleanUncommittedExtraction(string transaction){
+        string stage=Safe.In(destination,".mod-loader-snapshot-"+transaction);
+        Safe.NoLinks(stage);
+        if(Directory.Exists(stage)&&Directory.EnumerateFiles(stage,"*.rollback").Any())
+            throw new IOException("Há arquivos de recuperação sem recibo. A preparação foi preservada.");
+        CleanStage(stage);
+        if(Directory.Exists(stage))
+            throw new IOException("A pasta de preparação ainda está em uso ou contém outros arquivos.");
+    }
+
     internal string DiscardInterrupted(string transaction,string zip,string expectedHash) {
         Receipt receipt;
         if(transaction!=null){
             receipt=Read(transaction);
             if(receipt==null){
-                CleanStage(Safe.In(destination,".mod-loader-snapshot-"+transaction));
+                CleanUncommittedExtraction(transaction);
                 return null;
             }
         }else{
@@ -1029,14 +1053,23 @@ public sealed partial class InstalledSnapshotInstaller {
             if (!written.Contains(file.Path)) continue;
             try {
                 string target = Target(file.Path);
-                if (HashOrNull(target) != file.After) { preserved++; continue; }
                 string before = file.Expected;
+                string current=HashOrNull(target);
+                if(current==before&&!Directory.Exists(target)){file.Reverted=true;continue;}
+                if(current!=file.After){preserved++;continue;}
                 if (before == null) DeleteChecked(target, file.After);
                 else ReplaceChecked(Safe.In(stage, Fingerprint(file.Path) + ".rollback"), target, before, file.After);
                 file.Reverted = true;
             } catch (IOException) { preserved++; } catch (UnauthorizedAccessException) { preserved++; }
         }
-        receipt.ActiveOwners.Clear(); receipt.Status = preserved == 0 ? "rolledback" : "rollback-preserved"; Save(receipt);
+        if(preserved>0){
+            receipt.Status="installing";
+            Save(receipt);
+            throw new IOException(GeneralStyle.T(
+                "A reversão ficou incompleta. Os arquivos de recuperação foram preservados. Feche os programas que usam os arquivos e tente descartar novamente.",
+                "Rollback is incomplete. Recovery files were kept. Close programs using the files and retry discarding."));
+        }
+        receipt.ActiveOwners.Clear(); receipt.Status="rolledback"; Save(receipt);
     }
     internal static void ReplaceChecked(string source, string target, string desiredHash, string expectedCurrent,string preparedTemp=null) {
         Safe.NoLinks(source); Safe.NoLinks(target);
@@ -1096,7 +1129,10 @@ public sealed partial class InstalledSnapshotInstaller {
         TryCleanup(() => {
             Safe.NoLinks(stage);
             if (!Directory.Exists(stage)) return;
-            foreach (string file in Directory.GetFiles(stage)) { Safe.NoLinks(file); File.Delete(file); }
+            foreach (string file in Directory.GetFiles(stage)) {
+                if(!Regex.IsMatch(Path.GetFileName(file),@"\A(?:replace|(?:replace-)?[a-f0-9]{32}(?:\.rollback)?)\z"))continue;
+                DeleteTemporary(file);
+            }
             DeleteEmpty(stage);
         });
     }

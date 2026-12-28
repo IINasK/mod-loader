@@ -36,7 +36,7 @@ internal sealed partial class P2PService {
         if(modsOnly&&!compareBeforePack)throw new ArgumentException("O envio simples exige comparação inicial.");
         if(compareBeforePack&&!lifecycle)throw new ArgumentException("A comparação requer o protocolo atual.");
         lock(startGate){
-        if(!Engine.Running||Sessions.Count>=100)throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
+        if(!Engine.Running||!HasSessionRoom())throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
         string[] chosen=ids.Distinct(StringComparer.Ordinal).ToArray();
         if(chosen.Length==0||chosen.Any(id=>!state.List.Mods.Any(m=>m.Id==id)))throw new IOException("Escolha um preset com mods para compartilhar.");
         byte[] key=new byte[32];using(var random=RandomNumberGenerator.Create())random.GetBytes(key);

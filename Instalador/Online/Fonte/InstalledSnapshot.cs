@@ -453,12 +453,13 @@ public static partial class InstalledSnapshot {
             !SafeGenericPath(file.Path)&&owner.Files.Any(known=>!known.UserData&&String.Equals(known.Path,file.Path,StringComparison.OrdinalIgnoreCase));
     }
 
-    static void RequireCustomSnapshotPath(InstalledSnapshotFile file,SnapshotCatalogOwnership catalog,FixedMod owner){
+    static void RequireCustomSnapshotPath(InstalledSnapshotFile file,SnapshotCatalogOwnership catalog,FixedMod owner,bool localReceipt=false){
         string path=file.Path;
         bool owns=catalog!=null&&catalog.Owns(owner,path);
         if(catalog!=null&&catalog.Reserved(path)&&!owns)
             throw new IOException("A versão instalada usa um destino reservado pelo catálogo oficial: "+path);
         if(owns&&KnownCatalogBytes(file,owner))return;
+        if(!localReceipt&&InstalledFileOwnership.PrivateState(path))throw new IOException("Arquivo pessoal fora do compartilhamento: "+path);
         if(!SafeGenericPath(path)||catalog!=null&&!owns&&!LocalModPackage.Allowed(path)&&!SnapshotCatalogOwnership.KnownPluginData(owner,path))
             throw new IOException("Destino personalizado não autorizado: "+path);
     }
@@ -548,7 +549,7 @@ public static partial class InstalledSnapshot {
                         FixedFile expected;
                         if(!paths.TryGetValue(file.Path,out expected)||expected.Size!=file.Size||expected.Sha256!=file.Sha256)
                             throw new IOException("Arquivo diverge da receita fixada: "+file.Path);
-                    }else RequireCustomSnapshotPath(file,catalogOwnership,catalogOwnership==null?null:successors[owner]);
+                    }else RequireCustomSnapshotPath(file,catalogOwnership,catalogOwnership==null?null:successors[owner],localReceipt);
                 }
             }else {
                 if(file.ReuseLocal)throw new IOException("Configuração local não pode ser referenciada pelo pacote.");
@@ -617,7 +618,7 @@ public static partial class InstalledSnapshot {
     }
     static bool IsCustomConfig(string path){
         string extension=System.IO.Path.GetExtension(path).ToLowerInvariant();
-        return extension==".json"||extension==".ini"||extension==".toml";
+        return extension==".json"||extension==".ini"||extension==".toml"||extension==".cfg";
     }
     static void ValidateCustomConfig(InstalledSnapshotFile file,Stream input){
         if(file.Size>262144)throw new IOException("Configuração personalizada grande demais: "+file.Path);
@@ -625,7 +626,11 @@ public static partial class InstalledSnapshot {
             byte[] content=ReadBytes(input,262144);memory.Write(content,0,content.Length);
             string text=InstalledSnapshotConfig.Decode(memory.ToArray());
             if(System.IO.Path.GetExtension(file.Path).Equals(".json",StringComparison.OrdinalIgnoreCase))InstalledSnapshotConfig.Object(text);
-            else if(Regex.IsMatch(text,@"(?im)^\s*[^\r\n=]*(?:password|passwd|secret|credential|oauth|cookie|bearer|authorization|access.?token|refresh.?token|client.?id|api.?key|\btoken\b)[^\r\n=]*="))throw new IOException("Configuração personalizada contém dados privados: "+file.Path);
+            else foreach(string line in text.Split('\n')){
+                int split=line.IndexOfAny(new[]{'=',':'});
+                if(split>0&&ModDefaults.PrivateSetting(line.Substring(0,split).Trim()))
+                    throw new IOException("Configuração personalizada contém dados privados: "+file.Path);
+            }
         }
     }
     internal static byte[] ReadBytes(Stream input,int maximum) {

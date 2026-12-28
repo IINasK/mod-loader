@@ -18,7 +18,7 @@ public sealed partial class InstalledSnapshotInstaller {
             foreach(string id in receipt.ReplacedSyncBackups){
                 if(id==receipt.Id||!File.Exists(SyncBackupPath(id)))continue;
                 var previous=Read(id);
-                if(previous!=null&&previous.ManagedSyncBackup&&previous.SyncBackup&&previous.Status=="installed")
+                if(previous!=null&&!previous.RestorePending&&previous.ManagedSyncBackup&&previous.SyncBackup&&previous.Status=="installed")
                     DeleteTemporary(SyncBackupPath(previous.Id));
             }
         }
@@ -65,7 +65,7 @@ public sealed partial class InstalledSnapshotInstaller {
             .Select(item=>Tuple.Create(item.Receipt.Id,item.Receipt.Manifest.Name,File.GetLastWriteTime(item.Path))).ToArray();
     }
 
-    internal void RestoreSyncBackup(string id){
+    internal void RestoreSyncBackup(string id,Action afterReplace=null){
         var initial=Read(id);
         if(initial==null||!initial.SyncBackup)throw new IOException("Backup da sincronização ausente.");
         using(AcquireLock(initial.Manifest.Game)){
@@ -73,13 +73,17 @@ public sealed partial class InstalledSnapshotInstaller {
             var receipt=Read(id);
             if(receipt.Status!="installed"||!receipt.SyncBackup||receipt.SyncBackupRestored)
                 throw new IOException("Este backup não está disponível para restauração.");
-            if(AllReceipts().Any(other=>other.Status=="preparing"||other.Status=="installing"))
+            if(AllReceipts().Any(other=>other.Status=="preparing"||other.Status=="installing"||other.RestorePending&&other.Id!=id))
                 throw new IOException("Conclua a instalação interrompida antes de restaurar o backup.");
             var changes=RestorableChanges(receipt).ToArray();
             if(changes.Length==0)throw new IOException("Não há mais arquivos instalados a restaurar.");
-            string stage=Safe.In(destination,".mod-loader-restore-"+Guid.NewGuid().ToString("N"));
+            string stage=Safe.In(destination,".mod-loader-restore-"+receipt.Id);
+            Safe.NoLinks(stage);
+            bool resume=receipt.RestorePending;
+            if(!resume&&Directory.Exists(stage))throw new IOException("A pasta de restauração já existe.");
             Directory.CreateDirectory(stage);
             var restored=new List<Change>();
+            bool keep=resume;
             try{
                 using(var zip=ZipFile.OpenRead(SyncBackupPath(id))){
                     if(zip.Entries.Count!=SyncReplacements(receipt).Count())throw new IOException("O backup não corresponde ao recibo da sincronização.");
@@ -90,29 +94,45 @@ public sealed partial class InstalledSnapshotInstaller {
                         var entry=zip.GetEntry(file.Path);
                         if(entry==null||entry.Length>InstalledSnapshot.MaxFileBytes)throw new IOException("Arquivo ausente ou inválido no backup: "+file.Path);
                         string prepared=Safe.In(stage,Fingerprint(file.Path));
+                        if(resume)DeleteTemporary(prepared);
                         using(var input=entry.Open())
                         using(var output=new FileStream(prepared,FileMode.CreateNew,FileAccess.Write,FileShare.None))CopyBounded(input,output,entry.Length);
                         if(Safe.Hash(prepared)!=file.Expected)throw new IOException("O conteúdo do backup não confere: "+file.Path);
-                        if(hash==file.After)Backup(target,Safe.In(stage,Fingerprint(file.Path)+".rollback"),file.After);
+                        string rollback=prepared+".rollback";
+                        if(hash==file.After&&HashOrNull(rollback)!=file.After){
+                            if(resume)DeleteTemporary(rollback);
+                            Backup(target,rollback,file.After);
+                        }
                     }
                 }
+                if(!resume){receipt.RestorePending=true;Save(receipt);}
                 foreach(var file in changes){
                     Closed(receipt.Manifest.Game);
                     string current=Safe.In(stage,Fingerprint(file.Path)+".rollback");
-                    if(!File.Exists(current))continue;
+                    if(HashOrNull(Target(file.Path))==file.Expected)continue;
+                    if(!File.Exists(current))throw new IOException("A cópia de recuperação está ausente: "+file.Path);
                     ReplaceChecked(Safe.In(stage,Fingerprint(file.Path)),Target(file.Path),file.Expected,file.After,Safe.In(stage,"replace"));
                     restored.Add(file);
+                    if(afterReplace!=null)afterReplace();
                 }
                 foreach(var file in changes)file.Reverted=true;
                 receipt.SyncBackupRestored=true;
+                receipt.RestorePending=false;
                 Save(receipt);
-            }catch{
+                keep=false;
+            }catch(Exception failure){
                 foreach(var file in restored.AsEnumerable().Reverse()){
                     try{ReplaceChecked(Safe.In(stage,Fingerprint(file.Path)+".rollback"),Target(file.Path),file.After,file.Expected,Safe.In(stage,"replace"));}
-                    catch(IOException){}catch(UnauthorizedAccessException){}
+                    catch(IOException){keep=true;}catch(UnauthorizedAccessException){keep=true;}
+                }
+                if(keep)throw new IOException("Restauração interrompida. Os arquivos de recuperação foram preservados. Tente restaurar o backup novamente.",failure);
+                if(receipt.RestorePending||receipt.SyncBackupRestored){
+                    var original=Read(id);
+                    original.RestorePending=false;
+                    Save(original);
                 }
                 throw;
-            }finally{CleanStage(stage);}
+            }finally{if(!keep)CleanStage(stage);}
             TryCleanup(()=>RetireSyncBackups(receipt));
         }
     }
@@ -125,12 +145,14 @@ public sealed partial class InstalledSnapshotInstaller {
             var receipt=Read(receiptId);
             if(receipt==null||receipt.Status!="installed")return false;
             RetireSyncBackups(receipt);
+            if(receipt.SyncBackupRestored)CleanStage(Safe.In(destination,".mod-loader-restore-"+receipt.Id));
             string stage=Safe.In(destination,".mod-loader-snapshot-"+receipt.Id);
             Safe.NoLinks(stage);
             if(Directory.Exists(stage)) {
                 foreach(var change in receipt.Files) {
                     DeleteTemporary(Safe.In(stage,Fingerprint(change.Path)));
                     DeleteTemporary(Safe.In(stage,Fingerprint(change.Path)+".rollback"));
+                    DeleteTemporary(Safe.In(stage,"replace-"+Fingerprint(change.Path)));
                 }
                 DeleteEmpty(stage);
             }

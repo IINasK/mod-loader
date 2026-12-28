@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 internal sealed partial class P2PService {
@@ -24,7 +25,7 @@ internal sealed partial class P2PService {
                 (session.Recipients.Length==0||session.Recipients.Any(peer=>!Terminal(peer.Phase))))return;
             if(!discard&&!session.Sender&&(installedCatalog==null||installedData==null||session.ReceiptId==null))return;
             bool mayRelease=discard||session.Lifecycle||session.Sender||session.TransportReleased;
-            bool transport=mayRelease&&(Directory.Exists(Folder(session))||discard&&!session.TransportReleased);
+            bool transport=mayRelease&&(NeedsPayloadCleanup(Folder(session),session.TransportReleased)||discard&&!session.TransportReleased);
             bool installation=!discard&&!session.Sender&&!session.InstallArtifactsCleaned;
             if(!transport&&!installation&&!session.CleanupPending)return;
             FileStream offlineLease=null;
@@ -47,7 +48,7 @@ internal sealed partial class P2PService {
                     if(Engine.Running)CleanupTransport(session,false);
                     else {
                         if(discard)CloseHostDecision(session);
-                        P2PPack.DeleteSnapshot(Folder(session),0);
+                        ReleaseInstalledPayload(Folder(session));
                     }
                     session.TransportReleased=true;
                 }
@@ -73,6 +74,34 @@ internal sealed partial class P2PService {
                 }
             } finally {if(offlineLease!=null)offlineLease.Dispose();}
         }
+    }
+    static bool PayloadName(string path){
+        return Regex.IsMatch(Path.GetFileName(path),
+            @"\A(?:\.stignore|pack\.zip\.part|(?:\.syncthing\.|~syncthing~)(?:pack\.zip|ready\.json|sync-preview\.json)\.tmp|pack\.zip|ready\.json|sync-preview\.json)\z",
+            RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+    }
+    static bool NeedsPayloadCleanup(string folder,bool released){
+        if(!Directory.Exists(folder))return false;
+        if(!released)return true;
+        Safe.NoLinks(folder);
+        return Directory.EnumerateFiles(folder).Any(PayloadName);
+    }
+    // The transport lives in Documents. A user may put other files here.
+    static void ReleaseInstalledPayload(string folder){
+        Safe.NoLinks(folder);
+        if(!Directory.Exists(folder))return;
+        foreach(string path in Directory.GetFiles(folder).Where(PayloadName)){
+            Safe.NoLinks(path);File.Delete(path);
+        }
+        string marker=Safe.In(folder,".stfolder");
+        Safe.NoLinks(marker);
+        if(Directory.Exists(marker)){
+            foreach(string path in Directory.GetFiles(marker).Where(p=>Regex.IsMatch(Path.GetFileName(p),@"\Asyncthing-folder-[a-f0-9]{6}\.txt\z"))){
+                Safe.NoLinks(path);File.Delete(path);
+            }
+            if(!Directory.EnumerateFileSystemEntries(marker).Any())Directory.Delete(marker);
+        }
+        if(!Directory.EnumerateFileSystemEntries(folder).Any())Directory.Delete(folder);
     }
     void ValidateCleanupTarget(P2PSession session) {
         string folder=Path.GetFullPath(Folder(session)).TrimEnd('\\');

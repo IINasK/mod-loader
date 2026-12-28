@@ -14,10 +14,13 @@ internal static class GeneralP2PCleanupTests {
         try {
             OfflineSenders(root,check);
             InterruptedDiscard(root,check);
+            HistoryCapacity(root,check);
             AbandonedPreparation(root,check);
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
             BackupRetention(root,check);
+            BlockedRollback(root,check);
+            PrivatePayloads(root,check);
             Safe.WriteJson(Safe.In(root,"resultado-p2p-cleanup.json"),new{Passed=true,Checks=checks,RealGameTouched=false,NetworkUsed=false});
             return checks.Count;
         } catch(Exception ex) {
@@ -36,6 +39,30 @@ internal static class GeneralP2PCleanupTests {
         Directory.CreateDirectory(Safe.In(folder,".stfolder"));return folder;
     }
     static void Persist(P2PService service){Safe.WriteJson(Safe.In(service.Root,"sessions.json"),service.Sessions);}
+    static void HistoryCapacity(string root,Action<bool,string> check){
+        string home=Safe.In(root,"history"),store=Safe.In(root,"history-packs");
+        var completed=Session(false,true,true);
+        completed.ModsOnly=true;
+        completed.ReceiptId=Guid.NewGuid().ToString("N");
+        var canceled=Session(false,false,true);
+        canceled.Discarded=canceled.TransportReleased=canceled.ReceiptClosed=true;
+        using(var service=new P2PService(home,store,true)){
+            service.Sessions.AddRange(new[]{completed,canceled});
+            for(int i=0;i<98;i++){
+                var active=Session(true,false,true);
+                active.SelectedMods=Enumerable.Range(0,600).Select(n=>"fixture-mod-entry-"+n).ToArray();
+                service.Sessions.Add(active);
+            }
+            service.RegisterProject=session=>false;
+            service.DismissCompletedTransfer(completed);
+            check(!completed.HistoryDismissed,"A failed project save must remain available for retry.");
+            Persist(service);
+        }
+        using(var service=new P2PService(home,store,true)){
+            check(service.SnapshotSessions().Length==100&&service.HasSessionRoom()&&service.SnapshotSessions().Length==99&&
+                service.SnapshotSessions().All(s=>s.Id!=canceled.Id),"Reopen a large history and reclaim only a closed, discarded session at capacity.");
+        }
+    }
     static void InterruptedDiscard(string root,Action<bool,string> check){
         string home=Safe.In(root,"discard-home"),store=Safe.In(root,"discard-data");
         var incoming=Session(false,false,true);
@@ -103,6 +130,12 @@ internal static class GeneralP2PCleanupTests {
             check(!Directory.Exists(locked)&&!completed.CleanupPending&&!reopened.Engine.Running,"A background retry finishes cleanup after releasing the ZIP, without reopening sharing or starting the helper.");
             reopened.CleanupCompletedTransfers();
             check(!Directory.Exists(completedPath),"Repeated cleanup is idempotent and does not recreate a completed transfer directory.");
+            var withPersonal=Payload(reopened,completed);
+            string note=Safe.In(withPersonal,"personal.txt");
+            File.WriteAllText(note,"preserve");
+            reopened.CleanupCompletedTransfers();
+            check(File.ReadAllText(note)=="preserve"&&Directory.GetFiles(withPersonal).Length==1,
+                "Unknown files inside a completed transport survive removal of the downloaded payload.");
         }
     }
     static void AbandonedPreparation(string root,Action<bool,string> check) {
@@ -295,7 +328,19 @@ internal static class GeneralP2PCleanupTests {
             "The new confirmed backup replaces the previous one instead of accumulating copies.");
         observations.Add(new FileInfo(archives().Single()).Length);
         check(receive(third,true)==newest&&archives().Length==1,"An unchanged repeat does not multiply backups.");
-        installer.RestoreSyncBackup(newest);
+        FileStream restoreLock=null;
+        bool interrupted=false;
+        try{
+            installer.RestoreSyncBackup(newest,()=>{
+                restoreLock=File.OpenRead(path);
+                throw new IOException("Test interruption during restoration");
+            });
+        }catch(IOException){interrupted=true;}
+        finally{if(restoreLock!=null)restoreLock.Dispose();}
+        check(interrupted&&restoreLock!=null&&installer.HasSyncBackup(newest)&&
+            Directory.GetFiles(game,"*.rollback",SearchOption.AllDirectories).Any(),
+            "Blocked restoration retains its recovery data.");
+        new InstalledSnapshotInstaller(game,data,catalog,true).RestoreSyncBackup(newest);
         check(File.ReadAllText(path)=="2"&&File.Exists(Safe.In(game,"mods/added.txt"))&&archives().Length==0,
             "Restoration releases the consumed backup without removing new files.");
         observations.Add(0);
@@ -303,6 +348,61 @@ internal static class GeneralP2PCleanupTests {
             !Directory.GetDirectories(game,".mod-loader-*").Any(),"No partial archive or rollback tree remains.");
         Safe.WriteJson(Safe.In(root,"storage.json"),new{BackupBytes=observations});
     }
+    static void PrivatePayloads(string root,Action<bool,string> check){
+        int index=0;
+        foreach(var file in new Dictionary<string,string>{
+            {"mods/settings.cfg","username=fixture"},{"mods/config.json","{\"nested\":{\"sessionId\":\"fixture\"}}"},
+            {"mods/savegames/local.txt","fixture"},{"mods/local.preset","fixture"}}){
+            string zip=Pack(Directory.CreateDirectory(Safe.In(root,"private-"+index++)).FullName,
+                new Dictionary<string,string>{{file.Key,file.Value}});
+            bool refused=false;
+            try{InstalledSnapshot.Read(zip,Safe.Hash(zip),new FixedCatalog{Packages=new List<FixedMod>()});}
+            catch(IOException){refused=true;}
+            check(refused,"Private payload refused: "+file.Key);
+        }
+    }
+    static void BlockedRollback(string root,Action<bool,string> check){
+        string game=Directory.CreateDirectory(Safe.In(root,"locked-rollback")).FullName;
+        string data=Safe.In(root,"rollback-data"),target=Safe.In(game,"mods/replace.txt");
+        File.WriteAllText(Safe.In(game,".fixture-only"),"test");
+        Directory.CreateDirectory(Safe.In(game,"mods"));
+        File.WriteAllText(target,"original");
+        var catalog=new FixedCatalog{Packages=new List<FixedMod>()};
+        string zip=Pack(Directory.CreateDirectory(Safe.In(root,"locked-pack")).FullName,new Dictionary<string,string>{{"mods/replace.txt","incoming"}});
+        string hash=Safe.Hash(zip);
+        string abandoned=Guid.NewGuid().ToString("N");
+        string oldStage=Directory.CreateDirectory(Safe.In(game,".mod-loader-snapshot-"+abandoned)).FullName;
+        File.WriteAllText(Safe.In(oldStage,new string('a',32)),"partial");
+        string recovery=Safe.In(oldStage,new string('b',32)+".rollback");
+        File.WriteAllText(recovery,"original");
+        bool refused=false;
+        try{new InstalledSnapshotInstaller(game,data,catalog,true).DiscardInterrupted(abandoned,zip,hash);}
+        catch(IOException){refused=true;}
+        check(refused&&File.ReadAllText(recovery)=="original","An absent receipt does not authorize deleting recovery data.");
+        File.Delete(recovery);
+        foreach(bool backup in new[]{false,true}){
+            var installer=new InstalledSnapshotInstaller(game,data,catalog,true);
+            string transaction=null;
+            FileStream locked=null;
+            bool failed=false;
+            try{
+                installer.Install(zip,hash,message=>{
+                    if(!message.StartsWith("Instalado: ",StringComparison.Ordinal))return;
+                    locked=File.OpenRead(target);
+                    throw new IOException("Test failure after replacement");
+                },transaction:id=>transaction=id,chooseVersion:change=>true,receivingP2P:true,syncBackup:backup,previousTransaction:abandoned);
+            }catch(IOException){failed=true;}
+            finally{if(locked!=null)locked.Dispose();}
+            check(!Directory.Exists(oldStage),"Resuming removes the interrupted extraction before allocating another.");
+            check(failed&&locked!=null&&Directory.GetFiles(game,"*.rollback",SearchOption.AllDirectories).Length==1,
+                "A failed reversal must retain the verified original until recovery.");
+            new InstalledSnapshotInstaller(game,data,catalog,true).DiscardInterrupted(transaction,zip,hash);
+            check(File.ReadAllText(target)=="original"&&Directory.GetDirectories(game,".mod-loader-*").Length==0&&
+                Directory.GetFiles(data,"*.zip",SearchOption.AllDirectories).Length==0,
+                "Retrying discard restores the original and releases temporary backups.");
+        }
+    }
+
     static string Pack(string root,Dictionary<string,string> files) {
         var manifest=new InstalledSnapshotManifest{Name="Fixture",Game="generic"};
         manifest.List.Mods.Add(new GeneralModEntry{Id="fixture",Name="Fixture",DefaultVariant="default",Variants=new List<GeneralModVariant>{

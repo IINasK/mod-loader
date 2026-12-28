@@ -519,7 +519,7 @@ internal sealed partial class P2PService {
                 },requireExact:options!=null&&options.Exact,exactCleanup:session.SyncCleanup,
                     exactPreview:exactPreview,modsOnlyPreview:modsOnlyPreview,receivingP2P:true,
                     approvedGeneratedConfigs:exactPreview!=null?ApprovedGeneratedConfigs(exactPreview):ReadApprovedGeneratedConfigs(session),
-                    syncBackup:options!=null?(bool?)options.BackupUpdates:null);
+                    syncBackup:options!=null?(bool?)options.BackupUpdates:null,previousTransaction:session.TransactionId);
                 session.SyncBackupAvailable=installer.HasSyncBackup(session.ReceiptId);
                 if(session.SyncBackupAvailable){
                     foreach(var previous in SnapshotSessions().Where(s=>s!=session&&s.SyncBackupAvailable&&

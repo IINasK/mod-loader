@@ -242,6 +242,7 @@ internal sealed partial class P2PService {
             throw new IOException("O pacote e a pasta de instalação pertencem a tipos de jogo diferentes.");
 
         var comparison=new P2PSyncComparison{Session=session,PreviewHash=hash,Destination=destination,
+            Unavailable=InstalledSnapshot.CountOutsidePack(preview),Unverified=(preview.UnverifiedMods??new string[0]).Length,
             Exact=preview.RequiresMirror,ModsOnly=preview.ModsOnly,NightCoop=preview.ModsOnly&&cyberpunk,Required=new string[0],
             ProjectName=preview.ProjectName,PresetName=preview.Project.Presets.Select(preset=>preset.Name).FirstOrDefault(),
             GeneratedConfigs=preview.Files.Where(file=>file.Generated).Select(file=>file.Path).ToArray()};
@@ -355,8 +356,6 @@ internal sealed partial class P2PService {
         comparison.HostOutsideMissing=outsideMissing;
         comparison.LocalOnly=localOnly.ToArray();
         comparison.Matching=preview.List.Mods.Count-absentNames.Count-differentNames.Count;
-        comparison.Unavailable=InstalledSnapshot.CountOutsidePack(preview);
-        comparison.Unverified=(preview.UnverifiedMods??new string[0]).Length;
         return comparison;
     }
 

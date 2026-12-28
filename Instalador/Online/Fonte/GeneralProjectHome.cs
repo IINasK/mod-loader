@@ -694,7 +694,7 @@ internal sealed partial class GeneralProjectHome : Form {
     internal IEnumerable<InstalledSnapshotInstaller> P2PInboxBackups(string destination=null){
         if(!Directory.Exists(Path.Combine(ReceiveData,"P2P")))return Enumerable.Empty<InstalledSnapshotInstaller>();
         var service=SharingService(ReceiveData);
-        return service.SnapshotSessions().Where(session=>!session.Sender&&session.Completed&&!String.IsNullOrEmpty(session.Destination))
+        return service.SnapshotSessions().Where(session=>!session.Sender&&(session.Completed||session.SyncBackupAvailable)&&!String.IsNullOrEmpty(session.Destination))
             .Select(session=>session.Destination).Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(root=>Directory.Exists(root)&&(destination==null||String.Equals(root,destination,StringComparison.OrdinalIgnoreCase)))
             .Select(root=>new InstalledSnapshotInstaller(root,ReceiveData,catalog,fixture)).ToArray();

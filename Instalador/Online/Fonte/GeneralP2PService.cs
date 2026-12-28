@@ -74,6 +74,7 @@ internal sealed class P2PSession {
     public bool Sender, Paused, AutoInstall, Completed, ListImported, HistoryDismissed;
     public bool TransportReleased, InstallArtifactsCleaned, CleanupPending;
     public bool SyncBackupAvailable, SyncBackupRestored;
+    internal bool AwaitingProjectSave {get{return !Sender&&Completed&&ModsOnly&&!ListImported;}}
     public string CleanupError;
     [System.Web.Script.Serialization.ScriptIgnore] public DateTime NextCleanupUtc;
     public override string ToString(){return GeneralStyle.T(Sender?"Enviando · ":"Recebendo · ",Sender?"Sending · ":"Receiving · ")+Name;}
@@ -139,7 +140,9 @@ internal sealed partial class P2PService : IDisposable {
             ReviewReceived=list=>GeneralNexusInfo.ReviewReceivedList(list);
         }
         if(File.Exists(statePath)){
-            if(new FileInfo(statePath).Length>1000000)throw new IOException("Registro de compartilhamentos inválido.");
+            // WriteJson uses UTF-8 and the same serializer. Never reject a
+            // successfully written index solely because of its encoded size.
+            if(new FileInfo(statePath).Length>3L*Safe.Json.MaxJsonLength)throw new IOException("Registro de compartilhamentos inválido.");
             Sessions=Safe.Json.Deserialize<List<P2PSession>>(File.ReadAllText(statePath));
         }else Sessions=new List<P2PSession>();
         if(Sessions==null||Sessions.Count>100)throw new IOException("Registro de compartilhamentos inválido.");
@@ -204,10 +207,33 @@ internal sealed partial class P2PService : IDisposable {
         installedSessions=Sessions.Where(s=>s.Mode=="installed-zip").ToArray();
     }
     internal P2PSession[] SnapshotSessions(){lock(Sessions)return Sessions.ToArray();}
-    void Save(){lock(Sessions){Safe.WriteJson(statePath,Sessions);RefreshSessions();}}
+    volatile bool pendingStateWrite;
+    void Save(){
+        lock(Sessions){
+            pendingStateWrite=true;
+            Safe.WriteJson(statePath,Sessions);
+            pendingStateWrite=false;
+            RefreshSessions();
+        }
+    }
+    // Keep recent history for diagnostics and replay detection. At capacity
+    // reclaim only finalized entries whose transport and receipts are closed.
+    internal bool HasSessionRoom(){
+        lock(Sessions){
+            if(Sessions.Count<100)return true;
+            int index=Sessions.FindIndex(s=>s.Mode=="installed-zip"&&s.TransportReleased&&!s.CleanupPending&&
+                !s.SyncBackupAvailable&&s.Stage==null&&(s.Discarded||s.Completed&&s.HistoryDismissed)&&
+                (s.Sender||s.Discarded||s.ListImported&&s.InstallArtifactsCleaned)&&
+                (!s.Lifecycle||(s.Sender?s.Recipients.All(p=>p.ReceiptClosed):s.ReceiptClosed)));
+            if(index<0)return false;
+            ForgetSession(Sessions[index]);
+            return true;
+        }
+    }
     internal void DismissCompletedTransfer(P2PSession session){
         lock(Sessions){
             if(!Sessions.Contains(session)||!session.Completed||session.Discarded||session.HistoryDismissed)return;
+            if(session.AwaitingProjectSave&&RegisterProject!=null)return;
             session.HistoryDismissed=true;
             try{Save();}
             catch{session.HistoryDismissed=false;throw;}
@@ -245,6 +271,7 @@ internal sealed partial class P2PService : IDisposable {
     void Pump(){
         if(disposed||Interlocked.Exchange(ref pumping,1)!=0)return;
         try{
+            if(pendingStateWrite)Save();
             CleanupCompletedTransfers();
             try{DetectAcceptances();}catch(Exception ex){OnlineDiagnostics.Record("p2p.accept.waiting",null,ex.GetType().Name);}
             try{ObserveConnectionDiagnostics(DateTime.UtcNow);}catch(Exception ex){OnlineDiagnostics.Record("p2p.diagnostic.observe",null,ex.GetType().Name);}
@@ -259,10 +286,12 @@ internal sealed partial class P2PService : IDisposable {
             TryDiagnosticIo(()=>ProcessDiagnosticTransfers(transfers));
             foreach(var s in receivers){if(disposed)break;if(s.Paused||s.Mode=="installed-zip")continue;try{if(File.Exists(Safe.In(Folder(s),"pack.json")))AllowFiles(s);}catch(Exception ex){OnlineDiagnostics.Record("p2p.waiting",null,"Aguardando manifesto conferido.",new{ErrorType=ex.GetType().Name});}}
         }
+        catch(IOException ex){OnlineDiagnostics.Record("p2p.poll.io",null,ex.GetType().Name);}
+        catch(UnauthorizedAccessException ex){OnlineDiagnostics.Record("p2p.poll.io",null,ex.GetType().Name);}
         finally{Interlocked.Exchange(ref pumping,0);}
     }
     internal P2PSession ShareInstalled(GeneralModState state,IEnumerable<string> ids,FixedCatalog catalog,string appData,bool includeConfigs,Action<string> report){
-        if(!Engine.Running||Sessions.Count>=100)throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
+        if(!Engine.Running||!HasSessionRoom())throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
         var s=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Sender=true,Mode="installed-zip"};
         string folder=FolderForNew(s.Id);
         if(!String.IsNullOrEmpty(state.Destination)&&Path.GetFullPath(folder).StartsWith(Path.GetFullPath(state.Destination).TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException("A transferência deve ficar fora da pasta do jogo.");
@@ -368,6 +397,11 @@ internal sealed partial class P2PService : IDisposable {
         lock(startGate){
         Engine.RemoveFolder(s.Id);
         CloseHostDecision(s);
+        if(s.Mode=="installed-zip"){
+            ValidateCleanupTarget(s);
+            ReleaseInstalledPayload(Folder(s));
+            return;
+        }
         if(!retry){P2PPack.DeleteSnapshot(Folder(s),0);return;}
         try{P2PPack.DeleteSnapshot(Folder(s));}
         catch(IOException){
@@ -380,7 +414,7 @@ internal sealed partial class P2PService : IDisposable {
         }
     }
     internal P2PSession Share(GeneralModState state,IEnumerable<string> ids,FixedCatalog catalog,DownloadCache cache,Action<string> report){
-        if(!Engine.Running||Sessions.Count>=100)throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
+        if(!Engine.Running||!HasSessionRoom())throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
         var session=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Sender=true};
         // Never allow exporting original archives directly from the active destination tree.
         string folder=Safe.In(Store,session.Id);
@@ -442,21 +476,36 @@ internal sealed partial class P2PService : IDisposable {
             ReceiveHostDecision(existing);
             return existing;
         }
-        if(Sessions.Count>=100)throw new IOException("Remova compartilhamentos antigos antes de receber outro.");
+        if(!HasSessionRoom())throw new IOException("Remova compartilhamentos antigos antes de receber outro.");
         if(autoInstall&&invite.Game==P2PInvite.CyberpunkGame&&P2PInvite.CyberpunkFolder(destination)==null)
             throw new IOException("Escolha a pasta do Cyberpunk 2077 que contém bin\\x64\\Cyberpunk2077.exe.");
         if(invite.Mode=="installed-zip"&&autoInstall){if(String.IsNullOrWhiteSpace(destination)||!Directory.Exists(destination))throw new IOException("Escolha a pasta de instalação antes de receber.");Safe.NoLinks(destination);}
         var session=new P2PSession{ReceiveOptions=options,Id=invite.Folder,Name=invite.Name,Hash=invite.ManifestHash,Peer=invite.Device,Mode=invite.Mode,Size=invite.Size,Deferred=invite.Deferred,Automatic=invite.Automatic,Lifecycle=invite.Schema>=2,CompareBeforePack=invite.Schema==3,Destination=destination,AutoInstall=autoInstall,RelayDevice=invite.RelayDevice};
         session.AutoSyncOnClean=autoSyncOnClean&&session.AutoInstall&&session.CompareBeforePack;
-        string folder=Folder(session);Directory.CreateDirectory(folder);
-        // Receive the pinned manifest first. Other remote files are ignored until its allow-list is validated.
-        File.WriteAllText(Safe.In(folder,".stignore"),invite.Mode=="installed-zip"?(invite.Deferred?DeferredIgnores(session):"!pack.zip\n*\n"):"!pack.json\n*\n",new UTF8Encoding(false));
-        AdvertiseAcceptance(session);Engine.ConfigurePeerWithRelay(session.Peer,session.RelayDevice);Engine.ConfigureFolder(session.Id,folder,ReceiveLabel(session),false,session.Peer);
+        string folder=Folder(session);
+        ValidateCleanupTarget(session);
+        if(File.Exists(folder)||Directory.Exists(folder))throw new IOException("A pasta de recebimento já existe. O conteúdo foi preservado.");
+        Directory.CreateDirectory(folder);
         try{
+            // Receive the pinned manifest first. Other remote files are ignored until its allow-list is validated.
+            File.WriteAllText(Safe.In(folder,".stignore"),invite.Mode=="installed-zip"?(invite.Deferred?DeferredIgnores(session):"!pack.zip\n*\n"):"!pack.json\n*\n",new UTF8Encoding(false));
+            AdvertiseAcceptance(session);
+            Engine.ConfigurePeerWithRelay(session.Peer,session.RelayDevice);
+            Engine.ConfigureFolder(session.Id,folder,ReceiveLabel(session),false,session.Peer);
             if(session.Lifecycle)ConfigureReceipt(session,session.Peer,false);
             ReceiveHostDecision(session);
             AddSession(session);
-        }catch{CloseHostDecision(session);Engine.RemoveFolder(session.Id);throw;}
+        }catch{
+            try{
+                if(session.Lifecycle)CloseReceipt(session,Engine.Device);
+                CloseHostDecision(session);
+                Engine.RemoveFolder(session.Id);
+                ReleaseInstalledPayload(folder);
+            }catch(Exception cleanup){
+                OnlineDiagnostics.Record("p2p.accept.cleanup",null,cleanup.GetType().Name);
+            }
+            throw;
+        }
         return session;
     }
     internal P2PSession Authorize(string code){

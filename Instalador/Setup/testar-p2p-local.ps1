@@ -109,4 +109,5 @@ foreach($suite in $Testes){
         ConvertTo-Json -InputObject $results|Set-Content -LiteralPath $report
         $results[-1]
     }
+    if(!$results[-1].Limpo){throw "O teste $suite deixou uma pasta temporária em $name."}
 }

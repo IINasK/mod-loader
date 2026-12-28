@@ -1033,7 +1033,8 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             update.Enabled=full.Enabled=showChoices&&!owner.busy&&view.Connected&&!view.Unavailable&&!session.Paused&&!view.RemotePaused&&(view.Accepted||preview);
             if(update.Enabled)owner.service.NotifyChoice(session);
             dismiss.Visible=true;
-            dismiss.Enabled=!owner.busy&&(session.Sender||session.Completed||showDiscard);
+            dismiss.Enabled=!owner.busy&&(session.Sender||session.Completed||showDiscard)&&
+                !(session.AwaitingProjectSave&&owner.service.RegisterProject!=null);
             dismiss.AccessibleName=session.Completed?T("Remover transferência concluída","Remove completed transfer")
                 :session.Sender?T("Cancelar envio","Cancel send"):T("Cancelar recebimento","Cancel download");
             owner.tips.SetToolTip(dismiss,dismiss.AccessibleName);
