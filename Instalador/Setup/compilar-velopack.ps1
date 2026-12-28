@@ -31,5 +31,7 @@ if($dev){
 & (Join-Path $source 'compilar.ps1') -VelopackBuildDirectory $app -NuGetPackages $NuGetPackages -Dev:$dev
 & $Vpk pack --packId $packId --packVersion $version --packDir $app --mainExe $exe --packTitle $title --packAuthors IINasK --shortcuts StartMenu --runtime win-x64 --channel $channel --icon (Join-Path $source 'Assets\ModLoader.ico') --outputDir $release
 if($LASTEXITCODE){throw 'Empacotamento Velopack falhou'}
-Copy-Item -LiteralPath (Join-Path $release "$packId-$channel-Setup.exe") -Destination (Join-Path $release $setup) -Force
+# Both release workflows publish only the canonical installer. Keep the feed
+# and full package untouched, and do not leave a second copy of the setup.
+Move-Item -LiteralPath (Join-Path $release "$packId-$channel-Setup.exe") -Destination (Join-Path $release $setup) -Force
 Get-FileHash -LiteralPath (Join-Path $release $setup)
