@@ -9,10 +9,21 @@ using System.Threading.Tasks;
 
 internal sealed class P2PReceiveOptions {
     public bool Exact, UpdateKnown, BackupUpdates, ReplaceConflicts, UseHostVersions;
+    public bool OnlyMissing, NeedsReview;
     public string[] UserFolders = new string[0];
 
-    internal bool? UpdateBackup() { return UseHostVersions || Exact || UpdateKnown ? (bool?)BackupUpdates : null; }
+    void RequireReplacementConsent(){
+        if(!OnlyMissing)return;
+        NeedsReview=true;
+        throw new IOException(GeneralStyle.T("Há arquivos novos no destino. Nada foi substituído. Clique em Retomar para revisar.",
+            "New files appeared at the destination. Nothing was replaced. Click Resume to review."));
+    }
+    internal bool? UpdateBackup() {
+        RequireReplacementConsent();
+        return UseHostVersions || Exact || UpdateKnown ? (bool?)BackupUpdates : null;
+    }
     internal bool Replace(ModVersionDifference difference) {
+        RequireReplacementConsent();
         if ((UseHostVersions || Exact || ReplaceConflicts) && difference.CanReplace) return true;
         if (UseHostVersions || Exact) throw new IOException(difference.Name + ": " + difference.Detail);
         difference.SkipSelected = difference.AllowSkip;
@@ -38,6 +49,7 @@ internal sealed class P2PSession {
     [System.Web.Script.Serialization.ScriptIgnore] public bool ConnectionObserved;
     [System.Web.Script.Serialization.ScriptIgnore] public DateTime NextChoiceScanUtc;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile GeneralModState OfferSource;
+    public string OfferFingerprint;
     public int? ModsOutsidePack;
     public string[] ReceivedGeneratedConfigs;
     public List<OwnedChange> SyncCleanup;
@@ -68,7 +80,7 @@ internal sealed class P2PTransferStatus {
     internal int Percent;
     internal string HostDecision;
     internal P2PSyncProgress HostScan;
-    internal bool Connected,RemotePaused,Accepted,Unavailable;
+    internal bool Connected,RemotePaused,Accepted,Unavailable,PackIndexed;
     internal P2PRecipientProgress[] Recipients=new P2PRecipientProgress[0];
 }
 internal sealed partial class P2PService : IDisposable {
@@ -274,7 +286,7 @@ internal sealed partial class P2PService : IDisposable {
         if(s.ReceiptId==null||installedCatalog==null)throw new IOException("O pacote ainda não foi instalado.");
         return new InstalledSnapshotInstaller(s.Destination,installedData,installedCatalog,installedFixture).ReadManifest(s.ReceiptId);
     }
-    internal void RetryInstalled(P2PSession s,string destination){
+    internal void RetryInstalled(P2PSession s,string destination,P2PReceiveOptions reviewed=null){
         lock(s){
         if(s.Mode!="installed-zip"||s.Sender||s.Completed)throw new IOException("Selecione um pacote recebido ainda não instalado.");
         if(s.Stage!=null)throw new IOException("A instalação já começou. Aguarde terminar.");
@@ -282,6 +294,11 @@ internal sealed partial class P2PService : IDisposable {
         if((s.TransactionId!=null||s.CompareBeforePack&&HasSyncChoice(s))&&!String.Equals(s.Destination,destination,StringComparison.OrdinalIgnoreCase))
             throw new IOException("Retome a instalação na pasta original.");
         if(!Directory.Exists(destination))throw new IOException("Escolha uma pasta de instalação existente.");Safe.NoLinks(destination);
+        if(reviewed!=null){
+            if(!s.ModsOnly||s.ReceiveOptions==null||!s.ReceiveOptions.NeedsReview||!reviewed.UseHostVersions)
+                throw new IOException("Este recebimento não está aguardando revisão.");
+            s.ReceiveOptions=reviewed;
+        }
         s.Destination=Path.GetFullPath(destination);
         s.AutoInstall=true;s.Error=null;s.Held=false;s.RecoveryPending=false;s.Paused=false;
         Engine.Pause(s.Id,false);Save();
@@ -537,13 +554,32 @@ internal sealed partial class P2PService : IDisposable {
         var completion=Engine.Get("db/completion?folder="+s.Id+"&device="+s.Peer);
         result.Accepted=completion.ContainsKey("remoteState")&&(Convert.ToString(completion["remoteState"])=="valid"||Convert.ToString(completion["remoteState"])=="paused");
         result.RemotePaused=completion.ContainsKey("remoteState")&&Convert.ToString(completion["remoteState"])=="paused";
-        if(s.Paused||s.Size<=0||result.Percent==100)return result;
-        if(s.Sender)result.Percent=(int)Math.Max(0,Math.Min(99,Convert.ToDouble(completion["completion"])));
-        else{var local=Engine.Get("db/status?folder="+s.Id);long global=Convert.ToInt64(local["globalBytes"]),needed=Convert.ToInt64(local["needBytes"]);result.Percent=global==0?0:(int)Math.Max(0,Math.Min(99,(s.Size-needed)*100.0/s.Size));}
-        long partial=PartialBytes(s);if(partial>0)result.Percent=Math.Max(result.Percent,(int)Math.Min(99,partial*100.0/s.Size));
+        if(s.Paused||result.Percent==100)return result;
+        long size=s.Size;
+        if(size==0){
+            if(s.Sender||!s.Deferred||s.Discarded||s.Held||s.RecoveryPending||s.Error!=null||
+                !result.Accepted||s.CompareBeforePack&&!HasSyncChoice(s))return result;
+            // The ZIP may be indexed before ready.json. Only ResolveDeferred can authorize the size and hash.
+            Dictionary<string,object> index;
+            try{index=Engine.Get("db/file?folder="+s.Id+"&file=pack.zip");}
+            catch(System.Net.WebException ex){
+                var response=ex.Response as System.Net.HttpWebResponse;
+                if(response==null||response.StatusCode!=System.Net.HttpStatusCode.NotFound)throw;
+                response.Dispose();return result;
+            }
+            object value;
+            var global=index!=null&&index.TryGetValue("global",out value)?value as Dictionary<string,object>:null;
+            if(global==null||!global.TryGetValue("size",out value)||!Int64.TryParse(Convert.ToString(value),out size)||
+                size<=0||size>P2PPack.MaxTotal||global.TryGetValue("deleted",out value)&&Convert.ToBoolean(value))return result;
+            result.PackIndexed=true;
+            if(File.Exists(Safe.In(Folder(s),"pack.zip"))){result.Percent=99;return result;}
+        }
+        else if(s.Sender)result.Percent=(int)Math.Max(0,Math.Min(99,Convert.ToDouble(completion["completion"])));
+        else{var local=Engine.Get("db/status?folder="+s.Id);long global=Convert.ToInt64(local["globalBytes"]),needed=Convert.ToInt64(local["needBytes"]);result.Percent=global==0?0:(int)Math.Max(0,Math.Min(99,(size-needed)*100.0/size));}
+        long partial=PartialBytes(s,downloadSize:size);if(partial>0)result.Percent=Math.Max(result.Percent,(int)Math.Min(99,partial*100.0/size));
         return result;
     }
-    long PartialBytes(P2PSession s,string recipient=null){
+    long PartialBytes(P2PSession s,string recipient=null,long downloadSize=0){
         // Syncthing's needBytes counts unfinished files, not their downloaded blocks.
         var events=Engine.Request("GET","events?events="+(s.Sender?"RemoteDownloadProgress":"DownloadProgress")+"&limit=16&timeout=0",null) as System.Collections.IEnumerable;
         if(events==null)return 0;
@@ -557,7 +593,7 @@ internal sealed partial class P2PService : IDisposable {
             }
             if(!data.TryGetValue(s.Id,out folderRaw))return 0;
             var folder=folderRaw as Dictionary<string,object>;if(folder==null||!folder.TryGetValue("pack.zip",out fileRaw))return 0;
-            var progress=fileRaw as Dictionary<string,object>;return progress!=null&&progress.ContainsKey("bytesDone")?Math.Min(s.Size,Convert.ToInt64(progress["bytesDone"])):0;
+            var progress=fileRaw as Dictionary<string,object>;return progress!=null&&progress.ContainsKey("bytesDone")?Math.Min(downloadSize,Convert.ToInt64(progress["bytesDone"])):0;
         }
         return 0;
     }

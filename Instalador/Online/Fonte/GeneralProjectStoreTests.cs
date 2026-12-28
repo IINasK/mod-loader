@@ -155,9 +155,79 @@ internal static class GeneralProjectStoreTests {
         Throws(() => templateStore.Read());
         check(Safe.Hash(builtInIndexPath) == tamperedHash, "Índice com nome de padrão adulterado é recusado sem sobrescrita.");
 
+        TestReceivedProjects(root,check);
         TestJunction(root, store, check, skipped);
         Safe.WriteJson(Path.Combine(root, "resultado-project-store.json"), new { Passed = true, Tests = checks, Skipped = skipped, RealGameTouched = false, NetworkUsed = false });
         return checks.Count;
+    }
+
+    static void TestReceivedProjects(string root,Action<bool,string> check){
+        string target=Safe.In(root,"cp"),inbox=Safe.In(root,"in"),archive=Safe.In(root,"received.zip");
+        Directory.CreateDirectory(Safe.In(target,"bin/x64"));
+        File.WriteAllText(Safe.In(target,"bin/x64/Cyberpunk2077.exe"),"fixture");
+        File.WriteAllText(Safe.In(target,".fixture-only"),"fixture");
+        FixedAsset asset;
+        var catalog=OnlineTests.MakeCatalog(root,out asset);
+        var incoming=Example("https://example.org/example.zip");
+        var manifest=new InstalledSnapshotManifest{Name="Kit",Game="cyberpunk2077",GameFileVersion=catalog.GameFileVersion,
+            TemplateId=GeneralProjectStore.CyberpunkTemplate,ModsOnly=true,Project=incoming,ProjectManualUpdateMods=new List<string>()};
+        manifest.List.Mods.Add(incoming.Mods.Single());
+        string path="archive/pc/mod/example.archive",source=Safe.In(root,path);
+        Directory.CreateDirectory(Path.GetDirectoryName(source));File.WriteAllText(source,"example");
+        manifest.Files.Add(new InstalledSnapshotFile{Path=path,Kind="file",Sha256=Safe.Hash(source),Size=new FileInfo(source).Length,
+            Owners=new List<string>{"example/default"}});
+        InstalledSnapshot.Write(archive,root,manifest,null,null,null,catalog);
+        string receipt=new InstalledSnapshotInstaller(target,inbox,catalog,true).Install(archive,Safe.Hash(archive),null);
+        var session=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Destination=target,ReceiptId=receipt};
+
+        var store=new GeneralProjectStore(Safe.In(root,"a"));
+        var local=Example("https://example.org/local.zip");
+        local.Mods.Single().Id="local";
+        local.Presets.Single().ModIds[0]="local";
+        local.Presets.Single().Id="personal";
+        local.Presets.Add(new GeneralModPreset{Id="kit",Name="Kit local",ModIds=new List<string>{"local"}});
+        local.Folders.Add(new GeneralModFolder{Id="folder",Name="Local",ModIds=new List<string>{"local"}});
+        var official=store.Create("Cyberpunk 2077",local,"dark","en",target+"\\",GeneralProjectStore.CyberpunkTemplate);
+        var state=store.Load(official);
+        string binding=Guid.NewGuid().ToString("N");
+        state.ManualUpdateMods.Add("local");state.SnapshotReceipts["local/default"]=binding;
+        var library=new GeneralModLibrary(Safe.In(store.DataPath(official),"lista.json"));
+        library.Save(state);
+        var received=store.CreateReceived(session,inbox,catalog);
+        state=store.Load(received);
+        check(received.Id==official.Id&&state.Destination==target+"\\"&&state.Theme=="dark"&&state.Language=="en"&&
+            state.SnapshotReceipts["local/default"]==binding&&state.SnapshotReceipts["example/default"]==receipt&&
+            state.ManualUpdateMods.SequenceEqual(new[]{"local"})&&state.List.Folders.Single().ModIds.Single()=="local",
+            "O pacote completo no mesmo destino preserva o projeto, preferências, pasta e vínculos locais.");
+        check(state.SelectedPreset=="kit"&&state.List.Presets.Count==3&&state.List.Presets.Any(p=>p.Id=="personal")&&
+            state.List.Presets.Single(p=>p.Name=="Kit local").Configurations.ContainsKey("local"),
+            "Presets exclusivos e edições com o mesmo ID sobrevivem ao primeiro recebimento.");
+        session.ReviewedProject=GeneralPresetProfiles.Copy(incoming);
+        session.ReviewedProject.Presets.Single().Name="Kit atualizado";
+        state=store.Load(store.CreateReceived(session,inbox,catalog));
+        check(state.List.Presets.Count==3&&GeneralPresetProfiles.Selected(state).Name=="Kit atualizado",
+            "Alterar somente o preset recebido no anfitrião atualiza o mesmo registro.");
+        GeneralPresetProfiles.Selected(state).Name="Minha edição";library.Save(state);
+        session.ReviewedProject.Presets.Single().Name="Novo envio";
+        store.CreateReceived(session,inbox,catalog);
+        state=store.Load(store.CreateReceived(session,inbox,catalog));
+        check(state.List.Presets.Count==4&&state.List.Presets.Count(p=>p.Name=="Minha edição")==1&&
+            GeneralPresetProfiles.Selected(state).Name=="Novo envio","Um reenvio após edições nos dois lados conserva cada edição uma única vez.");
+
+        var other=new GeneralProjectStore(Safe.In(root,"b"));
+        var original=other.Create("Cyberpunk 2077",local,"dark","en",Safe.In(root,"other"),GeneralProjectStore.CyberpunkTemplate);
+        string originalPath=Safe.In(other.DataPath(original),"lista.json"),before=Safe.Hash(originalPath);
+        var custom=other.Create("Cyberpunk 2077 (P2P)",local,"light","pt",target);
+        var separate=other.CreateReceived(session,inbox,catalog);
+        session.Id="ml-"+Guid.NewGuid().ToString("N");
+        var reopened=new GeneralProjectStore(other.Root);
+        var again=reopened.CreateReceived(session,inbox,catalog);
+        check(before==Safe.Hash(originalPath)&&separate.Id!=custom.Id&&separate.TemplateId==null&&again.Id==separate.Id&&
+            reopened.Read().Projects.Count==3&&reopened.Load(again).Destination==target&&
+            reopened.Load(again).SnapshotReceipts["example/default"]==receipt,
+            "Outra instalação usa um cadastro independente e reutilizável, sem sobrescrever o oficial ou um projeto pessoal homônimo.");
+        check(!Directory.GetFiles(reopened.DataPath(again),"*",SearchOption.AllDirectories).Any(file=>file.EndsWith(".zip")||file.EndsWith(".archive")),
+            "O cadastro da instalação alternativa não contém cópia de pacote nem de arquivos de mods.");
     }
 
     static GeneralModList Example(string source) {

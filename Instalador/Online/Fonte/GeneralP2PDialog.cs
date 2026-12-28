@@ -187,7 +187,10 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
     static GeneralSurface Field(Control control){var field=new GeneralSurface{Dock=DockStyle.Fill,Padding=new Padding(14,9,14,9),Margin=new Padding(0,0,0,Gap)};field.Controls.Add(control);return field;}
     void CopyInvitation(){
         Run(async()=>{
-            if(service.OpenInvitation(offer)==null)await PrepareLink();
+            var selected=ExportIds;
+            string preset=ExportPreset;
+            if(service.OpenInvitation(offer)==null||!await Task.Run(()=>MatchesOffer(offer,state,preset,selected,P2PService.OfferFingerprint(state))))
+                await PrepareLink();
             if(offer==null)return;
             CopyOpenInvitation();
         });
@@ -248,7 +251,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         await Poll();
     }
     void UpdateActions(){
-        generate.Enabled=!busy&&!service.Installing&&ExportIds.Length!=0;
+        generate.Enabled=!busy&&!service.Installing&&state.List.Mods.Count!=0;
         presets.Enabled=!busy;
         copy.Enabled=!busy&&output.Text.StartsWith("ML-P2P1:",StringComparison.Ordinal)&&service.InvitationOpen(offer);
         connect.Enabled=!busy&&!findingDestination&&!String.IsNullOrWhiteSpace(input.Text);
@@ -372,6 +375,12 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         destination.Text=CheckedDestination(selected,IncomingInvite());
         UpdateActions();
     }
+    internal static bool MatchesOffer(P2PSession session,GeneralModState project,string preset,string[] selected,string fingerprint){
+        return session.Deferred&&session.CompareBeforePack&&session.ModsOnly&&session.ExportAllPresets&&
+            session.ExportPreset==(preset??project.SelectedPreset)&&session.SelectedMods!=null&&
+            String.Equals(session.Destination,project.Destination,StringComparison.OrdinalIgnoreCase)&&
+            session.SelectedMods.SequenceEqual(selected)&&session.OfferFingerprint!=null&&session.OfferFingerprint==fingerprint;
+    }
     async Task PrepareLink(){
         var selected=ExportIds;
         string preset=ExportPreset;
@@ -380,12 +389,14 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         output.Text=T("Iniciando conexão…","Starting connection…");
         try{if(!service.Engine.Running)await Task.Run(()=>service.Start(Report));}
         catch{output.Clear();throw;}
-        var sessions=service.SnapshotSessions();
-        string packagePreset=preset??state.SelectedPreset;
-        offer=sessions.LastOrDefault(s=>service.InvitationOpen(s)&&s.Deferred&&s.CompareBeforePack&&s.ExportPreset==packagePreset&&
-            s.ModsOnly&&String.Equals(s.Destination,state.Destination,StringComparison.OrdinalIgnoreCase)&&(s.OfferSource==null||s.OfferSource.TemplateId==state.TemplateId)&&
-            s.ExportAllPresets&&s.SelectedMods!=null&&
-            new HashSet<string>(s.SelectedMods,StringComparer.Ordinal).SetEquals(selected));
+        var sessions=service.SnapshotSessions().Where(service.InvitationOpen).ToArray();
+        offer=sessions.Length==0?null:await Task.Run(()=>{
+            var snapshot=P2PService.ExportState(state,null,null,true);
+            string fingerprint=P2PService.OfferFingerprint(snapshot);
+            var match=sessions.LastOrDefault(s=>MatchesOffer(s,snapshot,preset,selected,fingerprint));
+            if(match!=null&&match.OfferSource==null)match.OfferSource=snapshot;
+            return match;
+        });
         if(offer==null){
             service.SetPreparationState(state);
             offer=await Task.Run(()=>service.BeginDeferred(state,selected,true,preset,exportAllPresets:true,compareBeforePack:true,modsOnly:true));
@@ -491,16 +502,24 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             layout.Controls.Add(new GeneralScrollView(intro),0,0);
             var update=new CheckBox{AutoSize=true,Checked=true,Text=modsOnly?T("Usar as versões do anfitrião nos mods reconhecidos","Use the host’s versions for recognized mods"):T("Atualizar mods com versão anterior reconhecida","Update mods with a recognized older version")};
-            var backup=new CheckBox{AutoSize=true,Checked=!modsOnly,Text=modsOnly?T("Guardar backup dos arquivos que serão substituídos","Back up files that will be replaced"):
-                exact?T("Guardar backup das versões reconhecidas que serão trocadas","Back up recognized versions being replaced"):
-                    T("Guardar backup dessas atualizações","Back up recognized updates")};
+            var backup=new CheckBox{Name="P2PBackupReplacements",AutoSize=true,Checked=false,
+                Text=T("Deseja fazer backup dos arquivos que serão substituídos?",
+                    "Back up the files that will be replaced?")};
             var replace=new CheckBox{AutoSize=true,Text=T("Substituir arquivos com conflito pelos do anfitrião","Replace conflicting files with the host’s copies")};
-            update.CheckedChanged+=(s,e)=>backup.Enabled=update.Checked;
+            EventHandler toggleBackup=(s,e)=>{
+                backup.Enabled=update.Checked||replace.Checked;
+                if(!backup.Enabled)backup.Checked=false;
+            };
+            update.CheckedChanged+=toggleBackup;
+            replace.CheckedChanged+=toggleBackup;
             var controls=exact||modsOnly?new[]{backup}:new[]{update,backup,replace};
             foreach(var control in controls){
                 layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 layout.Controls.Add(control,0,layout.RowStyles.Count-1);
             }
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.Controls.Add(new Label{AutoSize=true,Text=T("O novo backup P2P substitui o anterior deste destino após a instalação.",
+                "After installation, this backup replaces the previous P2P backup for this destination.")},0,layout.RowStyles.Count-1);
             var personal=new CheckBox{AutoSize=true,Text=T("Permitir instalação nas pastas abaixo","Allow installation in the folders below")};
             if(folders.Length>0){
                 layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -552,8 +571,13 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         }
     });}
     void Retry(P2PSession session){Run(async()=>{
+        P2PReceiveOptions reviewed=null;
+        if(!session.Sender&&session.ReceiveOptions!=null&&session.ReceiveOptions.NeedsReview){
+            reviewed=ChooseReceiveOptions(session.Name,false,new string[0],false,true);
+            if(reviewed==null)return;
+        }
         if(!service.Engine.Running)await Task.Run(()=>service.Start(Report));
-        await Task.Run(()=>{if(session.Sender)service.RetryPreparation(session);else service.RetryInstalled(session,session.Destination);});
+        await Task.Run(()=>{if(session.Sender)service.RetryPreparation(session);else service.RetryInstalled(session,session.Destination,reviewed);});
     });}
     void CloseTransfer(P2PSession session){
         if(!session.Completed&&!session.Sender){Discard(session);return;}
@@ -563,7 +587,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         }));
     }
     void Discard(P2PSession session){Run(async()=>{
-        if(GeneralDialog.Message(this,T("Descartar o arquivo recebido e reverter a parte registrada de uma instalação interrompida?","Discard the download and roll back the recorded part of an interrupted installation?"),T("Descartar recebimento","Discard download"),MessageBoxButtons.YesNo)==DialogResult.Yes)
+        if(GeneralDialog.Message(this,T("Descartar o download? Instalações interrompidas serão revertidas. Arquivos já instalados serão mantidos.","Discard the download? Interrupted installations will roll back. Files already installed will be kept."),T("Descartar recebimento","Discard download"),MessageBoxButtons.YesNo)==DialogResult.Yes)
             await Task.Run(()=>service.DiscardIncoming(session));
     });}
     void Import(P2PSession session){
@@ -575,11 +599,25 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             Complete(DialogResult.OK);
         }catch(Exception ex){Failed(ex);}
     }
+    internal string[] ModpackSelection(bool all,out string preset){
+        preset=all?null:ExportPreset;
+        return all?state.List.Mods.Select(item=>item.Id).ToArray():ExportIds;
+    }
     async Task GenerateModpack(){
+        bool all=ExportPreset==null;
+        if(!all){
+            var scope=GeneralDialog.Message(this,T("Quais presets incluir no ZIP?","Which presets should the ZIP include?")+"\r\n"+
+                T("Preset selecionado: ","Selected preset: ")+presets.Text,T("Gerar modpack","Generate modpack"),
+                MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question,MessageBoxDefaultButton.Button1,
+                yesLabel:T("Só este preset","This preset only"),noLabel:T("Todos os presets","All presets"),signal:false);
+            if(scope!=DialogResult.Yes&&scope!=DialogResult.No)return;
+            all=scope==DialogResult.No;
+        }
+        string preset;
+        var selected=ModpackSelection(all,out preset);
+        if(selected.Length==0)throw new IOException(T("Este preset não contém mods.","This preset has no mods."));
         status.ForeColor=GeneralStyle.Foreground;
         status.Text=T("Conferindo os mods antes de gerar o modpack…","Verifying mods before creating the modpack…");
-        var selected=ExportIds;
-        string preset=ExportPreset;
         var manifest=await Task.Run(()=>InstalledSnapshot.Inspect(P2PService.ExportState(state,preset,selected,preset==null),selected,catalog,service.ApplicationData,true,true));
         using(var save=new SaveFileDialog{Title=T("Salvar modpack","Save modpack"),Filter="Modpack ZIP|*.zip",FileName="Modpack.zip",OverwritePrompt=false}){
             if(save.ShowDialog(this)!=DialogResult.OK){status.Text="";return;}
@@ -654,7 +692,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         readonly TableLayoutPanel layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,Margin=Padding.Empty};
         readonly TableLayoutPanel progressRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty};
         readonly GeneralProgress progress=new GeneralProgress{Dock=DockStyle.Fill,Margin=Padding.Empty,Name="p2p-progress"};
-        bool wasPreparing;
+        bool wasPreparing,packIndexed;
         int lastDownloadPercent;
         readonly LinkLabel detail=new LinkLabel{
             Dock=DockStyle.Fill,AutoEllipsis=true,Margin=Padding.Empty,UseMnemonic=false,Name="p2p-transfer-status",
@@ -801,8 +839,10 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             SetHint(dates,historyHint);
             layout.RowStyles[1].Height=dates.Text.Length==0?0:22;
             view=last??new P2PTransferStatus();
-            bool prepared=session.PayloadHash!=null||session.Completed||!session.Deferred;
-            bool awaiting=session.CompareBeforePack&&!session.Completed&&session.PayloadHash==null&&!owner.service.HasSyncChoice(session);
+            if(session.Sender||session.Completed||session.PayloadHash!=null||!session.Deferred)packIndexed=false;
+            else if(session.Paused||view.Connected&&!view.Unavailable)packIndexed=session.Paused||view.PackIndexed;
+            bool prepared=session.PayloadHash!=null||session.Completed||!session.Deferred||packIndexed;
+            bool awaiting=session.CompareBeforePack&&!prepared&&!owner.service.HasSyncChoice(session);
             bool preview=awaiting&&owner.service.HasSyncPreview(session);
             string remoteChoice=session.Sender?session.Recipients.Select(peer=>peer.SyncChoicePhase).FirstOrDefault():null;
             bool waitingConnection=!session.Completed&&!session.Paused&&!view.RemotePaused&&session.Phase==null&&
@@ -919,7 +959,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             bool showPreparation=!prepared&&(session.Sender?(!awaiting||scanning):
                 !showTransfer&&(scanningHost||waitingForHost&&!comparingLocal));
             bool showingHost=showPreparation&&!comparingLocal&&(comparison==null||comparison.Indeterminate);
-            bool justPrepared=prepared&&wasPreparing&&!session.Completed;
+            bool justPrepared=prepared&&!packIndexed&&wasPreparing&&!session.Completed;
             wasPreparing=showingHost;
             if(session.Sender||!prepared||session.Completed||session.Phase!=null)lastDownloadPercent=0;
             else if(view.Connected&&!view.Unavailable&&!session.Paused)lastDownloadPercent=view.Percent;
@@ -1011,6 +1051,7 @@ internal sealed partial class GeneralModWindow {
         var saved=projectStore.Load(received);
         GeneralModLibrary.RestoreKnownMappings(saved.List,seed);
         state.List=saved.List;state.Destination=saved.Destination;state.SelectedPreset=saved.SelectedPreset;
+        state.ReceivedPresetHashes=saved.ReceivedPresetHashes;
         state.BodyChoice=saved.BodyChoice;state.ReceivedPreset=saved.ReceivedPreset;state.ManualUpdateMods=saved.ManualUpdateMods;
         state.ChosenVariants=saved.ChosenVariants;state.ResolvedDownloads=saved.ResolvedDownloads;
         state.CyberpunkImports=saved.CyberpunkImports;state.SnapshotReceipts=saved.SnapshotReceipts;

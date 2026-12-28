@@ -16,6 +16,7 @@ internal static class GeneralP2PCleanupTests {
             AbandonedPreparation(root,check);
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
+            BackupRetention(root,check);
             Safe.WriteJson(Safe.In(root,"resultado-p2p-cleanup.json"),new{Passed=true,Checks=checks,RealGameTouched=false,NetworkUsed=false});
             return checks.Count;
         } catch(Exception ex) {
@@ -157,7 +158,18 @@ internal static class GeneralP2PCleanupTests {
             receipt.Status="installing";typeof(InstalledSnapshotInstaller).GetMethod("Save",flags).Invoke(installer,new object[]{receipt});
             check(!installer.CleanupCompletedArtifacts(id)&&File.Exists(staged),"An in-progress installation journal retains its staged files and rollback data.");
             receipt.Status="installed";typeof(InstalledSnapshotInstaller).GetMethod("Save",flags).Invoke(installer,new object[]{receipt});
-            installer.CleanupCompletedArtifacts(id);installer.Remove(id,new[]{"fixture/default"},null);
+            installer.CleanupCompletedArtifacts(id);
+            var next=Pack(Directory.CreateDirectory(Safe.In(root,"repeat")).FullName,new Dictionary<string,string>{
+                {"mods/changed.txt","updated"},{"mods/new.txt","new"},{"mods/another.txt","extra"}});
+            string again=installer.Install(next,Safe.Hash(next),null,receivingP2P:true,syncBackup:false);
+            check(again!=id&&Directory.GetFiles(data,"*.bin",SearchOption.AllDirectories).Length==1,
+                "A later P2P receipt shares the required uninstall original instead of copying it.");
+            installer.Remove(id,new[]{"fixture/default"},null);
+            installer.CleanupCompletedArtifacts(id);
+            check(File.Exists(required)&&File.ReadAllText(Safe.In(game,"mods/changed.txt"))=="updated",
+                "Removing the original owner preserves the remaining receipt and its one restore source.");
+            installer.Remove(again,new[]{"fixture/default"},null);
+            check(!File.Exists(required),"Uninstall releases the shared original after the final owner restores it.");
             check(File.ReadAllText(Safe.In(game,"mods/changed.txt"))=="original user content"&&!File.Exists(Safe.In(game,"mods/new.txt")),"Uninstall still restores the preexisting file and removes only the mod's new file after cleanup.");
         }
     }
@@ -179,6 +191,78 @@ internal static class GeneralP2PCleanupTests {
         }
     }
     static string Fingerprint(string path){return InstalledSnapshot.Hash(Encoding.UTF8.GetBytes(path)).Substring(0,32);}
+    static void BackupRetention(string root,Action<bool,string> check){
+        string part=Safe.In(root,"verified.part"),final=Safe.In(root,"verified.zip");
+        File.WriteAllText(part,"verified");
+        int retries=0;
+        using(var handle=new FileStream(part,FileMode.Open,FileAccess.Read,FileShare.Read)){
+            P2PService.PromoteVerifiedPack(part,final,()=>{retries++;handle.Dispose();});
+        }
+        check(retries==1&&File.ReadAllText(final)=="verified"&&!File.Exists(part),
+            "A temporary reader lock retries only the verified rename.");
+        File.WriteAllText(part,"different");
+        bool refused=false;
+        try{P2PService.PromoteVerifiedPack(part,final,()=>retries++);}catch(IOException){refused=true;}
+        check(refused&&retries==1&&File.ReadAllText(final)=="verified","A conflicting final ZIP is never overwritten.");
+        var catalog=new FixedCatalog{Packages=new List<FixedMod>()};
+        string game=Directory.CreateDirectory(Safe.In(root,"retention")).FullName;
+        string data=Directory.CreateDirectory(Safe.In(root,"syncdata")).FullName;
+        File.WriteAllText(Safe.In(game,".fixture-only"),"test");
+        Directory.CreateDirectory(Safe.In(game,"mods"));
+        string path=Safe.In(game,"mods/version.txt");
+        File.WriteAllText(path,"before");
+        var installer=new InstalledSnapshotInstaller(game,data,catalog,true);
+        Func<string,string> pack=version=>Pack(Directory.CreateDirectory(Safe.In(root,"v"+version)).FullName,
+            new Dictionary<string,string>{{"mods/version.txt",version},{"mods/added.txt","added"}});
+        Func<string,bool?,string> receive=(zip,backup)=>installer.Install(zip,Safe.Hash(zip),null,
+            chooseVersion:change=>true,receivingP2P:true,syncBackup:backup);
+        Func<string[]> archives=()=>Directory.GetFiles(data,"*.zip",SearchOption.AllDirectories);
+        var observations=new List<long>();
+        string first=pack("1");
+        receive(first,null);
+        check(archives().Length==0&&!Directory.GetFiles(data,"*.bin",SearchOption.AllDirectories).Any(),
+            "No explicit backup consent means no permanent ZIP or per-file copy.");
+        observations.Add(0);
+        string second=pack("2");
+        string id=receive(second,true);
+        using(var service=new P2PService(Safe.In(root,"postcommit"),Safe.In(root,"after"),true)){
+            service.EnableInstalledReceive(catalog,data,true);
+            var incoming=Session(false,false,true);
+            incoming.Destination=game;incoming.TransactionId=id;incoming.ModsOnly=true;
+            service.Sessions.Add(incoming);
+            string folder=Payload(service,incoming);
+            int calls=0;
+            service.RegisterProject=session=>{calls++;return session.ReceiptId==id&&calls>1;};
+            bool blocked=false;
+            try{service.DiscardIncoming(incoming);}catch(IOException){blocked=true;}
+            check(blocked&&!incoming.Discarded&&Directory.Exists(folder),"An unsaved committed project stays recoverable.");
+            service.DiscardIncoming(incoming);
+            check(calls==2&&incoming.ListImported&&incoming.Discarded&&!incoming.Completed&&incoming.SyncBackupAvailable&&
+                File.ReadAllText(path)=="2"&&!Directory.Exists(folder),"Discard after commit keeps registration and backup without confirming parity.");
+        }
+        check(installer.HasSyncBackup(id)&&archives().Length==1,"A single backup is created on request.");
+        string retained=archives().Single();
+        observations.Add(new FileInfo(retained).Length);
+        using(var zip=ZipFile.OpenRead(retained))
+            check(zip.Entries.Single().FullName=="mods/version.txt","Only replaced content is stored.");
+        string third=pack("3");
+        bool failed=false;
+        try{installer.Install(third,Safe.Hash(third),null,failAfter:1,chooseVersion:change=>true,
+            receivingP2P:true,syncBackup:true);}catch(IOException){failed=true;}
+        check(failed&&File.ReadAllText(path)=="2"&&archives().Single()==retained,"A failed sync rolls back without retiring the previous backup.");
+        string newest=receive(third,true);
+        check(!File.Exists(retained)&&installer.HasSyncBackup(newest)&&archives().Length==1,
+            "The new confirmed backup replaces the previous one instead of accumulating copies.");
+        observations.Add(new FileInfo(archives().Single()).Length);
+        check(receive(third,true)==newest&&archives().Length==1,"An unchanged repeat does not multiply backups.");
+        installer.RestoreSyncBackup(newest);
+        check(File.ReadAllText(path)=="2"&&File.Exists(Safe.In(game,"mods/added.txt"))&&archives().Length==0,
+            "Restoration releases the consumed backup without removing new files.");
+        observations.Add(0);
+        check(!Directory.GetFiles(data,"*.part",SearchOption.AllDirectories).Any()&&
+            !Directory.GetDirectories(game,".mod-loader-*").Any(),"No partial archive or rollback tree remains.");
+        Safe.WriteJson(Safe.In(root,"storage.json"),new{BackupBytes=observations});
+    }
     static string Pack(string root,Dictionary<string,string> files) {
         var manifest=new InstalledSnapshotManifest{Name="Fixture",Game="generic"};
         manifest.List.Mods.Add(new GeneralModEntry{Id="fixture",Name="Fixture",DefaultVariant="default",Variants=new List<GeneralModVariant>{

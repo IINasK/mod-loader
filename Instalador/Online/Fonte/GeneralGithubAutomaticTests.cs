@@ -157,7 +157,12 @@ internal sealed partial class GeneralModWindow {
             using(var confirm=new Timer{Interval=25}){
                 confirm.Tick+=(s,e)=>{
                     var dialog=Application.OpenForms.OfType<GeneralInstallConfirmation>().FirstOrDefault();
-                    if(dialog!=null)dialog.DialogResult=DialogResult.OK;
+                    if(dialog!=null){
+                        var backupChoice=AllControls(dialog).OfType<CheckBox>().Single(box=>box.Name=="BackupUpdateSelection");
+                        check(!backupChoice.Checked,"Update backups require explicit selection.");
+                        backupChoice.Checked=true;
+                        AllControls(dialog).OfType<Button>().Single(button=>button.Name=="ConfirmPendingInstall").PerformClick();
+                    }
                 };
                 confirm.Start();form.primaryAction.PerformClick();
                 await Until(()=>automatic>0&&!form.working&&!form.scanning);confirm.Stop();

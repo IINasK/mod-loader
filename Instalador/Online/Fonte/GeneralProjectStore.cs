@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 
 internal sealed class GeneralProject {
     public string Id, Name;
-    public string TemplateId;
+    public string TemplateId, ReceivedTemplateId;
     public bool Legacy;
     public int WindowWidth, WindowHeight;
 }
@@ -118,6 +118,26 @@ internal sealed class GeneralProjectStore {
         }
     }
 
+    static bool SameDestination(string saved,string target){
+        return !String.IsNullOrWhiteSpace(saved)&&String.Equals(Path.GetFullPath(saved).TrimEnd('\\'),
+            Path.GetFullPath(target).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);
+    }
+
+    GeneralProject ReceivedTemplate(GeneralProjectIndex index,string template,string destination,out GeneralModState previous){
+        var original=index.Projects.FirstOrDefault(item=>item.TemplateId==template);
+        foreach(var candidate in index.Projects.Where(item=>item.TemplateId==template||item.ReceivedTemplateId==template)
+            .OrderByDescending(item=>item==original)){
+            var saved=Load(candidate);
+            if(!SameDestination(saved.Destination,destination)&&!(candidate==original&&String.IsNullOrWhiteSpace(saved.Destination)))continue;
+            previous=saved;
+            return candidate;
+        }
+        previous=null;
+        // Only the first installation owns the protected template. A second one stays editable and independent.
+        return new GeneralProject{Id=Guid.NewGuid().ToString("N"),Name=original==null?"Cyberpunk 2077":"Cyberpunk 2077 (P2P)",
+            TemplateId=original==null?template:null,ReceivedTemplateId=original==null?null:template};
+    }
+
     internal GeneralProject CreateReceived(P2PSession session,string sourceData,FixedCatalog catalog){
         lock(gate){
             var index=Read();
@@ -126,18 +146,19 @@ internal sealed class GeneralProjectStore {
             HashSet<string> appliedOutputs;
             var manifest=source.ReadReceivedManifest(session.ReceiptId,out appliedOutputs);
             bool official=manifest.TemplateId==CyberpunkTemplate;
-            var existing=index.Projects.FirstOrDefault(item=>official?item.TemplateId==CyberpunkTemplate:item.Id==id);
-            if(existing!=null&&!official)return existing;
-            if(existing==null&&index.Projects.Count>=200)throw new IOException("Use no máximo 200 projetos nesta biblioteca.");
-            var incoming=session.ReviewedProject??manifest.Project??manifest.List;
-            var name=(manifest.ProjectName??manifest.Name).Trim();
-            var project=existing??new GeneralProject{Id=id,Name=official?"Cyberpunk 2077":ProjectName(name.Substring(0,Math.Min(120,name.Length)).TrimEnd()),
-                TemplateId=official?CyberpunkTemplate:null};
+            GeneralModState previous=null;
+            GeneralProject project;
+            if(official)project=ReceivedTemplate(index,manifest.TemplateId,session.Destination,out previous);
+            else{
+                var existing=index.Projects.FirstOrDefault(item=>item.Id==id);
+                if(existing!=null)return existing;
+                var name=(manifest.ProjectName??manifest.Name).Trim();
+                project=new GeneralProject{Id=id,Name=ProjectName(name.Substring(0,Math.Min(120,name.Length)).TrimEnd())};
+            }
+            if(previous==null&&index.Projects.Count>=200)throw new IOException("Use no máximo 200 projetos nesta biblioteca.");
             string data=DataPath(project);
-            var previous=existing==null?null:Load(existing);
-            var list=official&&manifest.TemplateSubset
-                ?MergeReceivedPreset(previous==null?GeneralModLibrary.Seed(catalog,new ModImportItem[0]):Safe.Json.Deserialize<GeneralModList>(Safe.Json.Serialize(previous.List)),incoming)
-                :incoming;
+            var list=GeneralPresetProfiles.Copy(session.ReviewedProject??manifest.Project??manifest.List);
+            var receivedIds=new HashSet<string>(list.Presets.Select(preset=>preset.Id),StringComparer.Ordinal);
             var skipped=new HashSet<string>(source.ReadSkippedDestinations(session.ReceiptId),StringComparer.Ordinal);
             if(skipped.Count>0){
                 string group=index.Language=="en"?"Not installed":"Não instalados";
@@ -146,9 +167,13 @@ internal sealed class GeneralProjectStore {
                 foreach(var preset in list.Presets.Where(preset=>preset.ModIds.Any(skipped.Contains)))
                     if(!preset.Categories.Contains(group,StringComparer.OrdinalIgnoreCase))preset.Categories.Add(group);
             }
+            if(previous!=null)MergeReceivedPreset(previous.List,list);
+            else if(official&&manifest.TemplateSubset)MergeReceivedPreset(GeneralModLibrary.Seed(catalog,new ModImportItem[0]),list);
             var state=new GeneralModState{
-                List=list,Theme=index.Theme,Language=index.Language,Destination=session.Destination,
-                DownloadFolder=index.DownloadFolder,SelectedPreset=(manifest.Project??manifest.List).Presets.Select(preset=>preset.Id).FirstOrDefault(),
+                List=list,Theme=previous==null?index.Theme:previous.Theme,Language=previous==null?index.Language:previous.Language,
+                Destination=previous!=null&&!String.IsNullOrWhiteSpace(previous.Destination)?previous.Destination:session.Destination,
+                DownloadFolder=previous==null?index.DownloadFolder:previous.DownloadFolder,SelectedPreset=(manifest.Project??manifest.List).Presets.Select(preset=>preset.Id).FirstOrDefault(),
+                CoopCatalogMembershipApplied=previous!=null&&previous.CoopCatalogMembershipApplied,
                 BodyChoice=manifest.BodyChoice??(previous!=null&&manifest.TemplateSubset&&
                     !manifest.List.Mods.Any(mod=>GeneralModLibrary.IsHystBody(mod.Id))?previous.BodyChoice:null)
             };
@@ -159,23 +184,19 @@ internal sealed class GeneralProjectStore {
                     state.SuppressedModRecovery=previous.SuppressedModRecovery??new List<string>();
                     state.RecoveredModIds=(previous.RecoveredModIds??new List<string>()).Where(savedId=>list.Mods.Any(mod=>mod.Id==savedId)).ToList();
                 }
-                if(manifest.TemplateSubset){
-                    var replaced=new HashSet<string>(incoming.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
-                    foreach(var choice in previous.ChosenVariants.Where(pair=>!replaced.Contains(pair.Key)))
-                        state.ChosenVariants[choice.Key]=choice.Value;
-                }
             }
             var receivedDefinitions=state.List.Mods.ToDictionary(m=>m.Id,StringComparer.Ordinal);
             GeneralPresetProfiles.Project(state);
             state.ReceivedPreset=state.SelectedPreset;
             BindReceivedVariants(state,manifest,session.ReceiptId,receivedDefinitions,manifest.ModsOnly||session.ReceiveOptions!=null&&session.ReceiveOptions.Exact);
+            if(official)PreserveEditedPresets(previous,state,receivedIds);
             try{new ModOutputIndex(data,session.Destination).CaptureReceivedBaseline(session.Destination,manifest,appliedOutputs);}
             catch(IOException ex){OnlineDiagnostics.Failure("inventory.outputs.received",ex,"Registrar arquivos locais do receptor.");}
             catch(UnauthorizedAccessException ex){OnlineDiagnostics.Failure("inventory.outputs.received",ex,"Registrar arquivos locais do receptor.");}
             if(!String.Equals(Path.GetFullPath(sourceData),data,StringComparison.OrdinalIgnoreCase))
                 source.CopyReceivedRecognition(session.ReceiptId,data);
             new GeneralModLibrary(Path.Combine(data,"lista.json")).Save(state);
-            if(existing==null){index.Projects.Add(project);Write(index);}
+            if(previous==null){index.Projects.Add(project);Write(index);}
             return project;
         }
     }
@@ -216,18 +237,52 @@ internal sealed class GeneralProjectStore {
         if(manifest.BodyChoice!=null)state.BodyChoice=manifest.BodyChoice;
     }
 
-    static GeneralModList MergeReceivedPreset(GeneralModList baseline,GeneralModList incoming){
-        var mods=incoming.Mods.ToDictionary(mod=>mod.Id,StringComparer.Ordinal);
-        var presets=incoming.Presets.ToDictionary(preset=>preset.Id,StringComparer.Ordinal);
-        baseline.Mods=baseline.Mods.Select(mod=>mods.ContainsKey(mod.Id)?mods[mod.Id]:mod)
-            .Concat(incoming.Mods.Where(mod=>!baseline.Mods.Any(existing=>existing.Id==mod.Id))).ToList();
-        baseline.Presets=baseline.Presets.Where(preset=>!presets.ContainsKey(preset.Id)).Concat(incoming.Presets).ToList();
-        baseline.Categories=baseline.Categories.Concat(incoming.Categories).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        foreach(var description in incoming.CategoryDescriptions)baseline.CategoryDescriptions[description.Key]=description.Value;
-        foreach(var group in incoming.AlternativeGroups){
-            if(GeneralModLibrary.GroupColorAvailable(baseline,group.Key,group.Value.Color))baseline.AlternativeGroups[group.Key]=group.Value;
+    static void MergeReceivedPreset(GeneralModList baseline,GeneralModList incoming){
+        var mods=new HashSet<string>(incoming.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+        var presets=new HashSet<string>(incoming.Presets.Select(preset=>preset.Id),StringComparer.Ordinal);
+        incoming.Mods.AddRange(baseline.Mods.Where(mod=>!mods.Contains(mod.Id)));
+        incoming.Presets.AddRange(baseline.Presets.Where(preset=>!presets.Contains(preset.Id)));
+        incoming.Categories=incoming.Categories.Concat(baseline.Categories).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        incoming.CategoryDescriptions=new Dictionary<string,string>(incoming.CategoryDescriptions,StringComparer.OrdinalIgnoreCase);
+        foreach(var description in baseline.CategoryDescriptions)
+            if(!incoming.CategoryDescriptions.ContainsKey(description.Key))incoming.CategoryDescriptions.Add(description.Key,description.Value);
+        foreach(var group in baseline.AlternativeGroups)
+            if(!incoming.AlternativeGroups.ContainsKey(group.Key)&&GeneralModLibrary.GroupColorAvailable(incoming,group.Key,group.Value.Color))
+                incoming.AlternativeGroups.Add(group.Key,group.Value);
+        var assigned=new HashSet<string>(incoming.Folders.SelectMany(folder=>folder.ModIds),StringComparer.Ordinal);
+        foreach(var folder in baseline.Folders){
+            var rest=folder.ModIds.Where(id=>!assigned.Contains(id)).ToList();
+            if(rest.Count==0)continue;
+            var match=incoming.Folders.FirstOrDefault(item=>item.Id==folder.Id);
+            if(match!=null)match.ModIds.AddRange(rest);
+            else incoming.Folders.Add(new GeneralModFolder{Id=folder.Id,Name=folder.Name,SingleSelection=folder.SingleSelection,ModIds=rest});
         }
-        return baseline;
+    }
+
+    static string PresetHash(GeneralModPreset preset){
+        return GeneralUpdateOwnership.ReceiptFingerprint(preset);
+    }
+
+    static void PreserveEditedPresets(GeneralModState previous,GeneralModState state,HashSet<string> receivedIds){
+        // Compare the exact persisted form, including normalized descriptions, groups and variant choices.
+        GeneralModLibrary.PrepareForSave(state);
+        foreach(var preset in state.List.Presets.Where(item=>receivedIds.Contains(item.Id)))
+            state.ReceivedPresetHashes[preset.Id]=PresetHash(preset);
+        if(previous==null)return;
+        foreach(var local in previous.List.Presets){
+            string last=null,current;
+            if(previous.ReceivedPresetHashes!=null)previous.ReceivedPresetHashes.TryGetValue(local.Id,out last);
+            if(!state.ReceivedPresetHashes.TryGetValue(local.Id,out current)){
+                if(last!=null)state.ReceivedPresetHashes[local.Id]=last;
+                continue;
+            }
+            // A host-only change replaces its own revision. A local edit survives under its own identity.
+            string saved=PresetHash(local);
+            if(saved==last||saved==current)continue;
+            var copy=GeneralPresetProfiles.Copy(local);
+            copy.Id=Guid.NewGuid().ToString("N");
+            state.List.Presets.Add(copy);
+        }
     }
 
     static void KeepReceivedBindings(GeneralModState previous,GeneralModState received){
@@ -373,6 +428,8 @@ internal sealed class GeneralProjectStore {
         if (project == null || (project.Legacy ? project.Id != "legacy" : !Regex.IsMatch(project.Id ?? "", @"\A[a-f0-9]{32}\z"))) throw new IOException("Identificador de projeto inválido.");
         project.Name = ProjectName(project.Name);
         ValidateTemplate(project.TemplateId, project.Name, project.Legacy);
+        if(project.ReceivedTemplateId!=null&&(project.ReceivedTemplateId!=CyberpunkTemplate||project.TemplateId!=null||project.Legacy))
+            throw new IOException("Origem do projeto recebido inválida.");
     }
 
     static void ValidateTemplate(string templateId, string name, bool legacy) {

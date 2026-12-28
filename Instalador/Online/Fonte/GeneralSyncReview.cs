@@ -61,7 +61,8 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
                        "Checked items move out of the game folder. Use Undo last operation to restore them.")},0,3);
             foreach(var list in sections)list.SelectedIndexChanged+=(s,e)=>{
                 var row=list.SelectedItem as Choice;
-                if(row!=null)detail.Text=String.Join(Environment.NewLine,row.Extra.Files.Select(file=>file.Path));
+                if(row!=null)detail.Text=row.Extra.HostOnlyCount>0?row.Extra.ToString():
+                    String.Join(Environment.NewLine,row.Extra.Files.Select(file=>file.Path));
             };
             layout.Controls.Add(surface,0,2);
         }
@@ -191,8 +192,8 @@ internal sealed class GeneralP2PBackupDialog : GeneralDialog {
     }
 
     internal static async Task<bool> Restore(Control owner,InstalledSnapshotInstaller installer,string id){
-        if(GeneralDialog.Message(owner,T("Os arquivos substituídos nessa transferência voltarão à versão anterior. Os arquivos instalados do zero serão mantidos.",
-            "Replaced files in this transfer will return to their previous version. Newly installed files will be kept."),
+        if(GeneralDialog.Message(owner,T("Restaurar os arquivos substituídos dos mods ainda instalados? Arquivos novos serão mantidos. Após a restauração, o backup P2P será liberado.",
+            "Restore replaced files for mods still installed? New files will be kept. The P2P backup will be released after restoration."),
             T("Restaurar arquivos anteriores","Restore previous files"),MessageBoxButtons.OKCancel)!=DialogResult.OK)return false;
         await Task.Run(()=>installer.RestoreSyncBackup(id));
         return true;

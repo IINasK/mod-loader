@@ -282,7 +282,8 @@ internal sealed partial class P2PService {
                     new P2PSyncProgress{Done=100,Total=100,Packing=true});
             return;
         }
-        var state=session.OfferSource??preparationState;
+        var source=session.OfferSource;
+        var state=source??preparationState;
         bool choiceReceived=session.CompareBeforePack&&HasSyncChoice(session);
         if(session.CompareBeforePack&&session.Recipients.Length!=0){
             var recipient=session.Recipients[0];
@@ -308,6 +309,15 @@ internal sealed partial class P2PService {
             session.Error="A pasta de origem do pacote mudou. Abra o projeto com a pasta original e tente novamente.";
             Save();
             return;
+        }
+        if(source==null&&session.OfferFingerprint!=null&&session.PayloadHash==null){
+            if(OfferFingerprint(state)!=session.OfferFingerprint){
+                session.Error=GeneralStyle.T("O projeto mudou desde o convite. Gere um novo convite para enviar a versão atual.",
+                    "The project changed since the invitation. Create a new invitation to send the current version.");
+                Save();
+                return;
+            }
+            session.OfferSource=state;
         }
         InstalledSnapshotManifest plan=null;
         bool full=false;
@@ -496,8 +506,13 @@ internal sealed partial class P2PService {
                 },requireExact:options!=null&&options.Exact,exactCleanup:session.SyncCleanup,
                     exactPreview:exactPreview,modsOnlyPreview:modsOnlyPreview,receivingP2P:true,
                     approvedGeneratedConfigs:exactPreview!=null?ApprovedGeneratedConfigs(exactPreview):ReadApprovedGeneratedConfigs(session),
-                    syncBackup:options!=null&&options.UseHostVersions?(bool?)options.BackupUpdates:null);
-                if(options!=null&&options.UseHostVersions)session.SyncBackupAvailable=installer.HasSyncBackup(session.ReceiptId);
+                    syncBackup:options!=null?(bool?)options.BackupUpdates:null);
+                session.SyncBackupAvailable=installer.HasSyncBackup(session.ReceiptId);
+                if(session.SyncBackupAvailable){
+                    foreach(var previous in SnapshotSessions().Where(s=>s!=session&&s.SyncBackupAvailable&&
+                        s.ReceiptId!=null&&String.Equals(s.Destination,session.Destination,StringComparison.OrdinalIgnoreCase)))
+                        previous.SyncBackupAvailable=installer.HasSyncBackup(previous.ReceiptId);
+                }
                 var manifest=installer.ReadManifest(session.ReceiptId);
                 if(installer.ReadSkippedDestinations(session.ReceiptId).Length==0)
                     ApplyApprovedSyncCleanup(session,manifest);
@@ -538,7 +553,16 @@ internal sealed partial class P2PService {
                     SetPhase(session,"retry");
                     Notify();
                 }
-            }finally{session.Stage=null;Interlocked.Exchange(ref installing,0);TryCleanupCompletedTransfer(session);}
+            }finally{
+                session.Stage=null;
+                Interlocked.Exchange(ref installing,0);
+                // Publish a committed project promptly, without polling idle connections more often.
+                var timer=pump;
+                if(session.Completed&&session.ModsOnly&&RegisterProject!=null&&timer!=null&&!disposed){
+                    try{timer.Change(1,1000);}catch(ObjectDisposedException){}
+                }
+                TryCleanupCompletedTransfer(session);
+            }
         });
     }
 
@@ -585,6 +609,16 @@ internal sealed partial class P2PService {
                     session.Error=null;
                     SetPhase(session,"installed");
                     return;
+                }
+                // A committed transaction is not rolled back by discarding the download.
+                // Preserve its project and backup, but never signal verified parity to the host.
+                if(installed!=null&&!session.ListImported&&RegisterProject!=null){
+                    session.SyncBackupAvailable=installer.HasSyncBackup(installed);
+                    if(!RegisterProject(session))throw new IOException(GeneralStyle.T(
+                        "Os mods já foram instalados. Salve o projeto antes de descartar o download.",
+                        "Mods have been installed. Save the project before discarding the download."));
+                    session.ListImported=true;
+                    Save();
                 }
             }
             session.Discarded=true;

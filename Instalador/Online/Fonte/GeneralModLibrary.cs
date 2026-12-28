@@ -79,6 +79,7 @@ public sealed class GeneralModState {
     internal string TemplateId, ProjectName;
     internal bool TemplateSubset;
     public string Theme = "light", Language = "pt", SelectedPreset, BodyChoice, ReceivedPreset;
+    public Dictionary<string,string> ReceivedPresetHashes = new Dictionary<string,string>();
     public GeneralModList List = new GeneralModList();
     public Dictionary<string, string> ChosenVariants = new Dictionary<string, string>();
     public Dictionary<string, string> ResolvedDownloads = new Dictionary<string, string>();
@@ -136,13 +137,17 @@ public sealed class GeneralModLibrary {
     }
 
     public void Save(GeneralModState state) {
+        PrepareForSave(state);
+        Write(statePath, state);
+    }
+
+    internal static void PrepareForSave(GeneralModState state) {
         if (state == null) throw new IOException("Estado do Mod Loader inválido.");
         GeneralPresetProfiles.Capture(state);
         ValidateList(state.List, true);
         ValidateChoices(state);
         ApplyAuditedAdultFlags(state.List);
         GeneralPresetProfiles.Capture(state);
-        Write(statePath, state);
     }
 
     public void Export(string path, GeneralModList list, string selectedPreset = null) {

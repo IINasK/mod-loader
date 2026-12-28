@@ -98,7 +98,7 @@ internal sealed class GeneralUpdateConfirmation : GeneralDialog {
             actions.Controls.Add(defer);
         }
         backup=new CheckBox{Name="BackupUpdateSelection",Text=GeneralStyle.T("Criar backup","Create backup"),
-            Checked=offerBackup,Visible=offerBackup,AutoSize=true,Dock=DockStyle.Fill,UseMnemonic=false,Margin=new Padding(0,14,0,0)};
+            Checked=false,Visible=offerBackup,AutoSize=true,Dock=DockStyle.Fill,UseMnemonic=false,Margin=new Padding(0,14,0,0)};
         var footer=new TableLayoutPanel{ColumnCount=2,AutoSize=true,Dock=DockStyle.Fill,Margin=Padding.Empty};
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));

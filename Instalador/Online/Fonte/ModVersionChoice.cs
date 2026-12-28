@@ -50,7 +50,7 @@ internal sealed class GeneralReceivedUpdateDialog : GeneralDialog {
             count+GeneralStyle.T(" mods estão desatualizados. Deseja atualizá-los?"," mods are outdated. Update them?"));
         layout.Controls.Add(text,0,0);
         backup=new CheckBox{Name="BackupPreviousMods",Text=GeneralStyle.T("Criar backup","Create backup"),
-            Checked=true,AutoSize=true,MinimumSize=new Size(0,32),UseMnemonic=false};
+            Checked=false,AutoSize=true,MinimumSize=new Size(0,32),UseMnemonic=false};
         layout.Controls.Add(backup,0,1);
         var actions=GeneralTableDialogLayout.Commands();
         var update=GeneralStyle.Button(GeneralStyle.T("Atualizar","Update"),()=>Complete(DialogResult.Yes),true);

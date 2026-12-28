@@ -7,6 +7,49 @@ using System.Reflection;
 using System.Windows.Forms;
 
 internal static class GeneralP2PUiTests {
+    static void CheckOffer(P2PService service,FixedCatalog catalog,Action<bool,string> check){
+        var state=new GeneralModState{SelectedPreset="first",ProjectName="Demo"};
+        state.List.Mods.Add(new GeneralModEntry{Id="a",Name="A"});
+        state.List.Mods.Add(new GeneralModEntry{Id="b",Name="B"});
+        state.List.Presets.Add(new GeneralModPreset{Id="first",Name="First",ModIds=new List<string>{"a"}});
+        state.List.Presets.Add(new GeneralModPreset{Id="second",Name="Second",ModIds=new List<string>{"b"}});
+        state.List.CategoryDescriptions["First"]="A";state.List.CategoryDescriptions["Second"]="B";
+        var sent=new P2PSession{Deferred=true,CompareBeforePack=true,ModsOnly=true,ExportAllPresets=true,
+            ExportPreset="first",SelectedMods=new[]{"a"},OfferSource=P2PService.ExportState(state,"first",new[]{"a"},true)};
+        sent.OfferFingerprint=P2PService.OfferFingerprint(sent.OfferSource);
+        Func<bool> matches=()=>GeneralP2PDialog.MatchesOffer(sent,state,"first",new[]{"a"},P2PService.OfferFingerprint(state));
+        check(matches(),"An unchanged project reuses its open invitation.");
+        sent=Safe.Json.Deserialize<P2PSession>(Safe.Json.Serialize(sent));
+        state.List.CategoryDescriptions=new Dictionary<string,string>{{"Second","B"},{"First","A"}};
+        state.Theme="dark";state.Language="en";state.DownloadFolder="changed";
+        check(sent.OfferSource==null&&matches(),"A restarted session recognizes the same project despite dictionary order and UI changes.");
+        state.List.Presets.Reverse();
+        check(!matches(),"A change to preset order invalidates a persisted invitation.");
+        state.List.Presets.Reverse();
+        state.ChosenVariants["a"]="alternate";
+        check(!matches(),"A changed variant invalidates the invitation even with identical mod IDs.");
+        state.ChosenVariants.Clear();
+        state.ManualUpdateMods.Add("b");
+        check(!matches(),"A changed update preference invalidates the invitation.");
+        state.ManualUpdateMods.Clear();
+        state.List.Presets[1].Name="Renamed";
+        check(!matches(),"Renaming another preset invalidates the invitation.");
+        state.List.Presets[1].Name="Second";
+        state.ProjectName="New name";
+        check(!matches(),"The project name is compared even though the persisted state omits it.");
+        state.ProjectName="Demo";
+        sent.OfferFingerprint=null;
+        check(!matches(),"A legacy session without a fingerprint is preserved but not automatically reused.");
+        using(var dialog=new GeneralP2PDialog(service,state,catalog,false)){
+            string preset;
+            var all=dialog.ModpackSelection(true,out preset);
+            check(preset==null&&all.SequenceEqual(new[]{"a","b"})&&P2PService.ExportState(state,preset,all,true).List.Presets.Count==2,
+                "Manual ZIP export can include all presets and mods offline.");
+            check(dialog.ModpackSelection(false,out preset).SequenceEqual(new[]{"a"})&&preset=="first"&&state.SelectedPreset=="first",
+                "Selecting all for the ZIP does not change the P2P preset.");
+        }
+    }
+
     static void CheckConnectionPrompt(string root,string theme,string locale,Action<bool,string> check){
         const string pack="Com DLC Phantom Liberty";
         using(var prompt=GeneralP2PDialog.CreateConnectionPrompt(null,pack)){
@@ -79,6 +122,7 @@ internal static class GeneralP2PUiTests {
             }
             var foundGames=new List<string>{localGame};
             using(var service=new P2PService(Path.Combine(root,"private"),Path.Combine(root,"transport"),true)){
+                CheckOffer(service,catalog,check);
                 foreach(string theme in new[]{"light","light-red","dark","black"})foreach(string locale in new[]{"pt","en"}){
                     GeneralStyle.UseTheme(theme);GeneralStyle.Language=locale;GeneralStyle.AnimationsEnabled=false;
                     CheckConnectionPrompt(root,theme,locale,check);
@@ -390,6 +434,20 @@ internal static class GeneralP2PUiTests {
                         update();
                         check(active.Visible&&active.Value==62&&!active.Caption.Contains("62/100"),
                             "The same receiver bar shows actual package preparation: "+theme+locale);
+                        views[incoming].PackIndexed=true;update();
+                        check(active.Visible&&!active.Indeterminate&&active.Value==0&&pause.Visible&&
+                            active.Caption==(locale=="pt"?"Recebimento do pacote":"Pack download")&&
+                            incoming.Size==0&&incoming.PayloadHash==null,
+                            "An indexed ZIP enables the download bar and pause before ready.json: "+theme+locale);
+                        views[incoming].Percent=13;update();
+                        incoming.Paused=true;update();
+                        check(active.Value==13&&pause.Visible&&pause.AccessibleName==(locale=="pt"?"Retomar":"Resume"),
+                            "A paused download can resume before ready.json: "+theme+locale);
+                        incoming.Paused=false;views[incoming].Connected=false;views[incoming].PackIndexed=false;
+                        views[incoming].Percent=0;update();
+                        check(active.Visible&&active.Value==13&&active.Caption==(locale=="pt"?"Último progresso recebido":"Last download progress"),
+                            "A disconnect preserves the last pre-descriptor download measurement: "+theme+locale);
+                        views[incoming].Connected=true;update();
                         views[incoming].Percent=17;incoming.PayloadHash=offered.ManifestHash;
                         update();
                         check(active.Value==100&&active.Caption==(locale=="pt"?"Pacote preparado":"Pack prepared"),

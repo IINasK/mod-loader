@@ -16,12 +16,14 @@ public sealed partial class InstalledSnapshotInstaller {
         public string Id, Root, Status, PackageHash;
         public List<string> SkippedDestinations = new List<string>();
         public bool Recoverable, ManualCapture, SyncBackup, SyncBackupRestored;
+        public bool ManagedSyncBackup;
+        public string[] ReplacedSyncBackups;
         public InstalledSnapshotManifest Manifest;
         public List<string> ActiveOwners = new List<string>();
         public List<Change> Files = new List<Change>();
     }
     public sealed class Change {
-        public string Path, Before, After;
+        public string Path, Before, After, OriginalReceipt;
         public string Expected;
         public long Size;
         public bool Owned, Applied, Reverted, AcceptedHostSetting;
@@ -102,11 +104,22 @@ public sealed partial class InstalledSnapshotInstaller {
                     CleanStage(Safe.In(destination,".mod-loader-snapshot-"+complete.Id));return complete.Id;
                 }
                 var skipBackup=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // The journal rollback copy is temporary. Retain a ZIP only after
+                // an explicit choice, including when receiving a legacy invitation.
+                if(receivingP2P&&!syncBackup.HasValue){
+                    syncBackup=false;
+                    var ask=chooseUpdates;
+                    if(ask!=null)chooseUpdates=count=>{
+                        var decision=ask(count);
+                        syncBackup=decision==true;
+                        return decision;
+                    };
+                }
                 var approvals=ConfirmVersions(manifest,chooseVersion,receipts,skippedDestinations,chooseUpdates,skipBackup,requireAll,exactCleanup);
                 if(requireAll)RequireAllDestinations(skippedDestinations);
                 var groups=manifest.Files.GroupBy(f=>f.Path,StringComparer.OrdinalIgnoreCase).ToArray();
                 CheckDistinctTargets(groups.Select(group=>group.Key));
-                CheckSpace(manifest);
+                CheckSpace(manifest,syncBackup!=false);
                 var ownership = receipts.Where(r => r.Status == "installed" && r.ActiveOwners.Count > 0)
                     .SelectMany(r => r.Files.Where(f => !f.Reverted && f.Applied && f.Owned).Select(f => new { Receipt = r, File = f }))
                     .ToLookup(x => x.File.Path, StringComparer.OrdinalIgnoreCase);
@@ -135,10 +148,15 @@ public sealed partial class InstalledSnapshotInstaller {
                                 if(previous!=null) {
                                     change.Owned=true;
                                     change.Before=previous.File.Before;
-                                    if(change.Before!=null)Backup(BackupPath(previous.Receipt,change.Path),BackupPath(receipt,change.Path),change.Before);
+                                    if(change.Before!=null){
+                                        // A matching file still belongs to the same uninstall chain.
+                                        // Share its verified original even across successive receipts.
+                                        change.OriginalReceipt=previous.File.OriginalReceipt??previous.Receipt.Id;
+                                        VerifiedBackup(receipt,change);
+                                    }
                                 }
                             } else if(change.Expected!=null) {
-                                // Approved replacements retain a verified backup in addition to the transaction rollback file.
+                                // P2P uses the optional ZIP instead of a second per-file backup.
                                 change.Owned=true;
                                 if(syncBackup.HasValue||skipBackup.Contains(change.Path))change.Before=null;
                                 else Backup(Target(change.Path),BackupPath(receipt,change.Path),change.Expected);
@@ -153,6 +171,9 @@ public sealed partial class InstalledSnapshotInstaller {
                     if(checkpoint!=null)checkpoint();
                     if(syncBackup==true&&SyncReplacements(receipt).Any()){
                         receipt.SyncBackup=true;
+                        receipt.ManagedSyncBackup=true;
+                        receipt.ReplacedSyncBackups=receipts.Where(r=>r.Status=="installed"&&r.ManagedSyncBackup&&r.SyncBackup&&
+                            File.Exists(SyncBackupPath(r.Id))).Select(r=>r.Id).ToArray();
                         Save(receipt);
                         WriteSyncBackup(receipt,stage,checkpoint);
                     }
@@ -176,6 +197,7 @@ public sealed partial class InstalledSnapshotInstaller {
                     if(receipt.SyncBackup&&receipt.Status!="installed"&&receipt.Status!="preparing"&&!keepStage)
                         DeleteTemporary(SyncBackupPath(receipt.Id));
                     if(receipt.Status=="preparing"&&!receipt.SyncBackup)CleanStage(stage);
+                    if(receipt.Status=="installed")TryCleanup(()=>RetireSyncBackups(receipt));
                 }
             }
         }
@@ -526,6 +548,7 @@ public sealed partial class InstalledSnapshotInstaller {
         receipt.Status="installing";Save(receipt);
         ApplyPrepared(receipt,stage,true,report,checkpoint,progress,new List<string>(),null);
         receipt.Status="installed";Save(receipt);CleanStage(stage);
+        TryCleanup(()=>RetireSyncBackups(receipt));
         return receipt.Id;
     }
 
@@ -774,6 +797,8 @@ public sealed partial class InstalledSnapshotInstaller {
                 Report(report, "Removido: " + change.Path);
             }
             receipt.ActiveOwners = remaining.ToList(); Save(receipt);
+            TryCleanup(()=>ReleaseUnusedOriginals(receipt));
+            TryCleanup(()=>RetireSyncBackups(receipt));
             return removed + " arquivo(s) removido(s). " + preserved + " arquivo(s) preexistente(s), compartilhado(s), da base ou alterado(s) preservado(s).";
         }
     }
@@ -796,7 +821,7 @@ public sealed partial class InstalledSnapshotInstaller {
         }
     }
 
-    void CheckSpace(InstalledSnapshotManifest manifest) {
+    void CheckSpace(InstalledSnapshotManifest manifest,bool retainBackup) {
         long staged = 0, copies = 0, backups = 0;
         foreach (var group in manifest.Files.GroupBy(f => f.Path, StringComparer.OrdinalIgnoreCase)) {
             var file = group.First();
@@ -818,7 +843,7 @@ public sealed partial class InstalledSnapshotInstaller {
         }
         string targetDrive = Path.GetPathRoot(destination), dataDrive = Path.GetPathRoot(records);
         long targetNeeded = checked(staged + copies + 100L * 1048576);
-        long dataNeeded = checked(backups + 32L * 1048576);
+        long dataNeeded = checked((retainBackup?backups:0) + 32L * 1048576);
         if (String.Equals(targetDrive, dataDrive, StringComparison.OrdinalIgnoreCase)) targetNeeded = checked(targetNeeded + dataNeeded);
         if (new DriveInfo(targetDrive).AvailableFreeSpace < targetNeeded || new DriveInfo(dataDrive).AvailableFreeSpace < dataNeeded)
             throw new IOException("Espaço insuficiente para preparar os arquivos e preservar as configurações anteriores.");
@@ -877,9 +902,14 @@ public sealed partial class InstalledSnapshotInstaller {
         if (!Regex.IsMatch(id ?? "", "^[a-f0-9]{32}$")) throw new IOException("Identificador de snapshot inválido.");
         return Safe.In(records, id + ".json");
     }
-    string BackupPath(Receipt receipt, string path) { return Safe.In(records, "backups/" + receipt.Id + "/" + Fingerprint(path) + ".bin"); }
+    string BackupPath(Receipt receipt,string path){return OriginalPath(receipt.Id,path);}
+    string OriginalPath(string id,string path){
+        ReceiptPath(id); // Validate the local receipt ID before resolving an inherited original.
+        return Safe.In(records,"backups/"+id+"/"+Fingerprint(path)+".bin");
+    }
     string VerifiedBackup(Receipt receipt, Change change) {
-        string backup = BackupPath(receipt, change.Path);
+        string backup = OriginalPath(change.OriginalReceipt??receipt.Id,change.Path);
+        Safe.NoLinks(backup);
         if (!File.Exists(backup) || Safe.Hash(backup) != change.Before) throw new IOException("O backup local não confere; o arquivo atual foi preservado.");
         return backup;
     }

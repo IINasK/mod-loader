@@ -9,9 +9,12 @@ using System.Windows.Forms;
 internal sealed class P2PSyncExtra {
     internal string Name, GroupKey;
     internal bool Proven, Managed, ReviewOnly, Different, BackupAllowed;
+    internal int HostOnlyCount;
     internal OwnedChange[] Files;
     internal bool CanBackup { get { return !ReviewOnly&&(Proven||BackupAllowed); } }
     public override string ToString(){
+        if(HostOnlyCount>0)return String.Format(GeneralStyle.T("NightCoop · {0} arquivo(s) só no anfitrião",
+            "NightCoop · {0} file(s) only on the host"),HostOnlyCount);
         if(Different)return Name+" · "+GeneralStyle.T("Conteúdo diferente no anfitrião","Different content on host");
         if(ReviewOnly)return Name+" · "+GeneralStyle.T("Mantido no jogo","Kept in the game");
         if(BackupAllowed)return Name+" · "+Files.Length+" "+GeneralStyle.T("arquivo(s)","file(s)");
@@ -55,7 +58,7 @@ public sealed partial class FixedInstaller {
         return path.Substring(game.Length+1).Replace('\\','/');
     }
 
-    IEnumerable<string> ExtraTreeFiles(string directory) {
+    IEnumerable<string> ExtraTreeFiles(string directory,Action checkpoint=null) {
         var pending = new Stack<string>();
         pending.Push(directory);
         int visited = 0;
@@ -63,6 +66,7 @@ public sealed partial class FixedInstaller {
             string current = pending.Pop();
             Safe.NoLinks(current);
             foreach (string path in Directory.EnumerateFileSystemEntries(current)) {
+                if(checkpoint!=null)checkpoint();
                 if (++visited > 20000) throw new IOException("Há arquivos demais para conferir nesta pasta.");
                 Safe.NoLinks(path);
                 if (Directory.Exists(path)) pending.Push(path);
@@ -80,13 +84,13 @@ public sealed partial class FixedInstaller {
         return new HashSet<string>(catalog.Packages.SelectMany(NightCityDensity.KnownFiles).Select(file=>file.Path),StringComparer.OrdinalIgnoreCase);
     }
 
-    List<string> FindExtraPaths(bool includeKnown=false,bool verifyBuild=true) {
+    List<string> FindExtraPaths(bool includeKnown=false,bool verifyBuild=true,Action checkpoint=null) {
         if(verifyBuild)VerifyExtraCleanupBuild();
         var known = KnownModPaths();
         var paths = new List<string>();
         foreach (string root in ExtraFileRoots) {
             string directory = Safe.In(game, root);
-            if (Directory.Exists(directory)) paths.AddRange(ExtraTreeFiles(directory).Where(ExtraFilePath));
+            if (Directory.Exists(directory)) paths.AddRange(ExtraTreeFiles(directory,checkpoint).Where(ExtraFilePath));
         }
         foreach (string root in ExtraBundleRoots) {
             string directory = Safe.In(game, root);
@@ -94,11 +98,12 @@ public sealed partial class FixedInstaller {
             if (root == ExtraBundleRoots[0])
                 paths.AddRange(Directory.EnumerateFiles(directory, "*.dll").Select(RelativeGamePath));
             foreach (string bundle in Directory.EnumerateDirectories(directory)) {
+                if(checkpoint!=null)checkpoint();
                 string relative = RelativeGamePath(bundle);
                 Safe.NoLinks(bundle);
                 if (!includeKnown&&known.Any(path => InFolder(path, relative))) continue;
                 if (root == RedmodRoot && !File.Exists(Safe.In(game, relative + "/info.json"))) continue;
-                paths.AddRange(ExtraTreeFiles(bundle));
+                paths.AddRange(ExtraTreeFiles(bundle,checkpoint));
             }
         }
         paths = paths.Where(path => (includeKnown||!known.Contains(path)) && ExtraFilePath(path)).OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToList();
@@ -246,7 +251,7 @@ public sealed partial class FixedInstaller {
             if(checkpoint!=null)checkpoint();
             string target=Safe.In(game,path);Safe.NoLinks(target);
             if(!File.Exists(target))continue;
-            string hash=Safe.Hash(target);
+            string hash=SnapshotVerification.Hash(target,checkpoint);
             if(!ownership[path].Any(file=>file.Hash==hash))continue;
             if(result.Count>=InstalledSnapshot.MaxFiles)throw new IOException("Há mods demais fora do pacote para comparar.");
             result.Add(path,hash);
@@ -344,15 +349,17 @@ public sealed partial class FixedInstaller {
     }
 
     internal P2PSyncExtra[] PlanNightCoopExtras(InstalledSnapshotManifest host,Action checkpoint,string appData) {
-        var paths=NightCoopExtraPaths(host.Files);
+        var paths=NightCoopExtraPaths(host.Files,checkpoint);
         var hashes=SnapshotVerification.Map(paths,(path,poll)=>SnapshotVerification.Hash(Safe.In(game,path),poll),checkpoint);
         var keep=SyncProtectedPaths(host);
         var ownership=SyncOwnership(appData);
         var names=OwnershipNames();
         var extras=new List<P2PSyncExtra>();
+        int hostOnly=host.NightCoopExtraHashes==null?0:host.NightCoopExtraHashes.Count;
         for(int index=0;index<paths.Length;index++){
+            if(checkpoint!=null)checkpoint();
             string path=paths[index],hash=hashes[index],remoteHash=null;
-            if(host.NightCoopExtraHashes!=null)host.NightCoopExtraHashes.TryGetValue(SyncFolderId(path),out remoteHash);
+            if(host.NightCoopExtraHashes!=null&&host.NightCoopExtraHashes.TryGetValue(SyncFolderId(path),out remoteHash))hostOnly--;
             if(hash==remoteHash)continue;
             var matches=ownership[path].Where(anchor=>anchor.Hash==hash).ToArray();
             string owner=UniqueOwner(matches);
@@ -364,6 +371,10 @@ public sealed partial class FixedInstaller {
                 ReviewOnly=!canBackup,BackupAllowed=canBackup,Different=remoteHash!=null,
                 Files=new[]{new OwnedChange{Path=path,Before=hash}}});
         }
+        // Only opaque IDs travel in the preview. These files have no local
+        // path and must never become candidates for cleanup or backup.
+        if(hostOnly>0)extras.Add(new P2PSyncExtra{Name="NightCoop",HostOnlyCount=hostOnly,
+            ReviewOnly=true,Files=new OwnedChange[0]});
         return extras.GroupBy(extra=>new{extra.GroupKey,extra.CanBackup,extra.Managed,extra.Different})
             .Select(group=>{
                 var first=group.First();

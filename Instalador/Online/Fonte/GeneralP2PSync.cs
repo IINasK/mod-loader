@@ -135,6 +135,11 @@ internal sealed partial class P2PService {
         catch(WebException){/* The transport watcher retries when it reconnects. */}
     }
 
+    internal void CheckPreviewActive(P2PSession session){
+        if(disposed||session.Completed||session.Discarded||AllRecipientsFinished(session))
+            throw new OperationCanceledException();
+    }
+
     bool TryPrepareSync(P2PSession session,GeneralModState state,out InstalledSnapshotManifest plan,out bool full) {
         plan=null;full=false;
         if(session.Recipients.Length!=1)return false;
@@ -157,13 +162,14 @@ internal sealed partial class P2PService {
             Task.Run(()=>{
                 var elapsed=System.Diagnostics.Stopwatch.StartNew();
                 try{
+                    Action checkpoint=()=>CheckPreviewActive(session);
+                    checkpoint();
                     var source=ExportState(state,session.ExportPreset,session.SelectedMods,session.ExportAllPresets);
                     var preview=InspectForTransfer(session,review=>InstalledSnapshot.Inspect(source,session.SelectedMods,
-                        installedCatalog,installedData,false,true,()=>{
-                            if(disposed||session.Completed||session.Discarded)throw new OperationCanceledException();
-                        },skipProblem:review,
+                        installedCatalog,installedData,false,true,checkpoint,skipProblem:review,
                         inspectProgress:(done,total,item)=>session.SyncProgress=new P2PSyncProgress{Done=done,Total=total,Item=item},
                         includeUpdatePreferences:true,requireInstalledDependencies:session.ModsOnly));
+                    checkpoint();
                     preview.ModsOnly=session.ModsOnly;
                     if(preview.ModsOnly&&session.ExportAllPresets){
                         var projectIds=new HashSet<string>(preview.Project.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
@@ -171,15 +177,12 @@ internal sealed partial class P2PService {
                     }
                     preview.HostConfigProtocol=2;
                     if(wantsConfigs&&recipient.SupportsConfigPreview)
-                        IncludePreviewOutputs(session,source.Destination,preview,()=>{if(disposed||session.Discarded)throw new OperationCanceledException();});
+                        IncludePreviewOutputs(session,source.Destination,preview,checkpoint);
                     if(preview.ModsOnly&&preview.Game=="cyberpunk2077")
                         preview.NightCoopExtraHashes=new FixedInstaller(installedCatalog,source.Destination,installedFixture)
-                            .ReadNightCoopExtraHashes(preview.Files,()=>{if(disposed||session.Discarded)throw new OperationCanceledException();});
+                            .ReadNightCoopExtraHashes(preview.Files,checkpoint);
                     if(!preview.ModsOnly&&preview.Game=="cyberpunk2077"){
                         var engine=new FixedInstaller(installedCatalog,source.Destination,installedFixture);
-                        Action checkpoint=()=>{
-                            if(disposed||session.Discarded)throw new OperationCanceledException();
-                        };
                         preview.SyncGameInventory=engine.ReadSyncInventory(preview.Files,checkpoint,installedData);
                         if(preview.RequiresMirror){
                             preview.OutsideLuaSettings=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -187,13 +190,14 @@ internal sealed partial class P2PService {
                             preview.OutsideFolderIds=engine.OutsideGroupFolders(preview.Files,null,checkpoint).Keys.OrderBy(id=>id,StringComparer.Ordinal).ToArray();
                         }
                     }
-                    if(disposed||session.Completed||session.Discarded)return;
+                    checkpoint();
                     WriteSyncMessage(session,device,PreviewPath(session),PreviewName,preview);
+                    checkpoint();
                     ScanSyncFolder(session.Id,PreviewName);
                     OnlineDiagnostics.Record("p2p.preview.ready",null,"Comparação do anfitrião disponível.",
                         new{Id=DiagnosticId(session.Id),Files=preview.Files.Count,Milliseconds=elapsed.ElapsedMilliseconds});
                 }catch(Exception ex){
-                    if(!disposed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}
+                    if(!disposed&&!session.Completed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}
                 }finally{session.SyncProgress=null;session.Stage=null;}
             });
             return false;
@@ -456,7 +460,13 @@ internal sealed partial class P2PService {
     }
 
     internal static void VerifyExactContents(InstalledSnapshotManifest preview,InstalledSnapshotManifest installed){
-        if(preview.TemplateId!=installed.TemplateId||Safe.Json.Serialize(preview.List)!=Safe.Json.Serialize(installed.List)||
+        if(preview.Name!=installed.Name||preview.ProjectName!=installed.ProjectName||preview.TemplateId!=installed.TemplateId||
+            preview.TemplateSubset!=installed.TemplateSubset||preview.BodyChoice!=installed.BodyChoice||
+            preview.Game!=installed.Game||preview.GameFileVersion!=installed.GameFileVersion||preview.ModsOnly!=installed.ModsOnly||
+            Safe.Json.Serialize(preview.Project)!=Safe.Json.Serialize(installed.Project))
+            throw new IOException(GeneralStyle.T("O projeto recebido ou seus presets diferem da prévia confirmada.",
+                "The received project or its presets differ from the approved preview."));
+        if(Safe.Json.Serialize(preview.List)!=Safe.Json.Serialize(installed.List)||
             !(preview.ManualUpdateMods??new List<string>()).SequenceEqual(installed.ManualUpdateMods??new List<string>())||
             !(preview.ProjectManualUpdateMods??new List<string>()).SequenceEqual(installed.ProjectManualUpdateMods??new List<string>()))
             throw new IOException(GeneralStyle.T("Os mods recebidos não correspondem à seleção do anfitrião.","Received mods do not match the host's selection."));
@@ -496,11 +506,7 @@ internal sealed partial class P2PService {
         var preview=ReadModsOnlyPreview(session);
         var extras=new FixedInstaller(installedCatalog,session.Destination,installedFixture)
             .PlanNightCoopExtras(preview,checkpoint,installedData);
-        if(extras.Length==0)ForgetSyncDifferences(session);
-        else Safe.WriteJson(SyncDifferencesPath(session),extras.SelectMany(extra=>extra.Files.Select(file=>new P2PSyncDifference{
-            Kind=extra.Different?"different":"kept",Mod=extra.Name,Path=file.Path
-        })).ToArray());
-        session.SyncLocalExtrasKept=extras.Length;
+        SaveSyncDifferences(session,extras,Enumerable.Empty<P2PSyncDifference>());
     }
 
     bool AllowsLocalReuse(P2PSession session){
@@ -536,6 +542,8 @@ internal sealed partial class P2PService {
                     // Keep explicit review for replacement, cleanup and files outside the game.
                     if(!comparison.ModsOnly||!comparison.AllFilesMissing||comparison.UserFolders.Length!=0||
                         comparison.Extras.Length!=0||comparison.HostOutsideDifferences.Length!=0)return;
+                    // The clean-game consent must survive download delays and restarts.
+                    comparison.ReceiveOptions=new P2PReceiveOptions{OnlyMissing=true};
                     full=true;
                 }
                 int[] selected=new int[0];
@@ -564,6 +572,28 @@ internal sealed partial class P2PService {
         return comparison.HostOutsideDifferences.Select(path => new P2PSyncDifference {
             Kind = comparison.HostOutsideMissing.Contains(path) ? "missing" : "different", Path = path
         });
+    }
+
+    void SaveSyncDifferences(P2PSession session,P2PSyncExtra[] kept,IEnumerable<P2PSyncDifference> hostDifferences){
+        var differences=hostDifferences.ToList();
+        int hostCount=differences.Count,localCount=0;
+        foreach(var extra in kept){
+            if(extra.HostOnlyCount>0){
+                hostCount+=extra.HostOnlyCount;
+                differences.Add(new P2PSyncDifference{Kind="missing",Mod="NightCoop",
+                    Path=String.Format(GeneralStyle.T("{0} arquivo(s) só no anfitrião, fora do pacote",
+                        "{0} file(s) only on the host, outside the pack"),extra.HostOnlyCount)});
+                continue;
+            }
+            localCount++;
+            differences.AddRange(extra.Files.Select(file=>new P2PSyncDifference{
+                Kind=extra.Different?"different":"kept",Mod=extra.Name,Path=file.Path
+            }));
+        }
+        if(differences.Count==0)ForgetSyncDifferences(session);
+        else Safe.WriteJson(SyncDifferencesPath(session),differences.ToArray());
+        session.SyncLocalExtrasKept=localCount;
+        session.SyncHostFilesDifferent=hostCount;
     }
 
     string SyncDifferencesPath(P2PSession session) {
@@ -614,14 +644,7 @@ internal sealed partial class P2PService {
             OnlineDiagnostics.Record("p2p.sync.cleanup.approved",null,"Remoção de extras confirmada.",new{Mods=selected.Length,Files=cleanup.Count});
             var approved = new HashSet<int>(selected);
             var kept = comparison.Extras.Where((extra, index) => !approved.Contains(index)).ToArray();
-            var differences = kept.SelectMany(extra => extra.Files.Select(file => new P2PSyncDifference {
-                Kind = extra.Different?"different":"kept", Mod = extra.Name, Path = file.Path
-            })).Concat(HostDifferences(comparison)).ToArray();
-            if (differences.Length > 0)
-                Safe.WriteJson(SyncDifferencesPath(session), differences);
-            else ForgetSyncDifferences(session);
-            session.SyncLocalExtrasKept = kept.Length;
-            session.SyncHostFilesDifferent = comparison.HostOutsideDifferences.Length;
+            SaveSyncDifferences(session,kept,HostDifferences(comparison));
             Save();
             var choice=new SyncChoice{PreviewHash=hash,ModsOnly=preview.ModsOnly,Full=full,Exact=exact,ParityVersion=exact||preview.Files.Any(file=>file.Generated)?PreviewParityVersion(preview):0,Required=full?new string[0]:comparison.Required};
             WriteSyncMessage(session,Engine.Device,ChoicePath(session,Engine.Device),ChoiceName,choice);
@@ -699,14 +722,14 @@ public sealed partial class FixedInstaller {
             System.Text.RegularExpressions.RegexOptions.IgnoreCase));
     }
 
-    string[] NightCoopExtraPaths(IEnumerable<InstalledSnapshotFile> files){
-        var paths=OutsideModPaths(files,null).Where(IsNightCoopExtra).ToArray();
+    string[] NightCoopExtraPaths(IEnumerable<InstalledSnapshotFile> files,Action checkpoint){
+        var paths=OutsideModPaths(files,null,checkpoint).Where(IsNightCoopExtra).ToArray();
         if(paths.Length>InstalledSnapshot.MaxFiles)throw new IOException("Há arquivos de mods demais fora do pacote.");
         return paths;
     }
 
     internal Dictionary<string,string> ReadNightCoopExtraHashes(IEnumerable<InstalledSnapshotFile> files,Action checkpoint){
-        var paths=NightCoopExtraPaths(files);
+        var paths=NightCoopExtraPaths(files,checkpoint);
         var hashes=SnapshotVerification.Map(paths,(path,poll)=>SnapshotVerification.Hash(Safe.In(game,path),poll),checkpoint);
         return paths.Select((path,index)=>new{Id=SyncFolderId(path),Hash=hashes[index]})
             .ToDictionary(item=>item.Id,item=>item.Hash,StringComparer.Ordinal);
@@ -714,7 +737,7 @@ public sealed partial class FixedInstaller {
 
     internal string OutsideModFingerprint(IEnumerable<InstalledSnapshotFile> files,IEnumerable<string> removal,Action checkpoint,
         IDictionary<string,string> luaSettings=null){
-        var paths=OutsideModPaths(files,removal);
+        var paths=OutsideModPaths(files,removal,checkpoint);
         if(paths.Length>InstalledSnapshot.MaxFiles)throw new IOException("Há arquivos de mods demais fora do pacote.");
         var hashes=SnapshotVerification.Map(paths,(path,poll)=>SnapshotVerification.Hash(Safe.In(game,path),poll),checkpoint);
         if(luaSettings!=null)for(int index=0;index<paths.Length;index++)
@@ -725,13 +748,13 @@ public sealed partial class FixedInstaller {
         return InstalledSnapshot.Hash(Encoding.UTF8.GetBytes(String.Join("\n",entries)));
     }
 
-    string[] OutsideModPaths(IEnumerable<InstalledSnapshotFile> files,IEnumerable<string> removal){
+    string[] OutsideModPaths(IEnumerable<InstalledSnapshotFile> files,IEnumerable<string> removal,Action checkpoint){
         var exclude=new HashSet<string>(files.Select(file=>file.Path),StringComparer.OrdinalIgnoreCase);
         if(removal!=null)exclude.UnionWith(removal);
         string plugins=Safe.In(game,"bin/x64/plugins");Safe.NoLinks(plugins);
         var asi=Directory.Exists(plugins)?Directory.EnumerateFiles(plugins,"*.asi",SearchOption.TopDirectoryOnly)
             .Select(RelativeGamePath):Enumerable.Empty<string>();
-        return FindExtraPaths(true,false).Concat(asi).Where(path=>!exclude.Contains(path)&&!InstalledFileOwnership.PrivateState(path)&&NightCoopPayload(path))
+        return FindExtraPaths(true,false,checkpoint).Concat(asi).Where(path=>!exclude.Contains(path)&&!InstalledFileOwnership.PrivateState(path)&&NightCoopPayload(path))
             .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(path=>path,StringComparer.OrdinalIgnoreCase).ToArray();
     }
 }

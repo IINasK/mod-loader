@@ -27,6 +27,11 @@ internal sealed partial class P2PService {
         public string Hash,Tag;
         public long Size;
     }
+    // Only the local session retains this digest. Preserve preset order but ignore dictionary order and UI state.
+    internal static string OfferFingerprint(GeneralModState project){
+        return GeneralUpdateOwnership.ReceiptFingerprint(new{project.TemplateId,project.ProjectName,project.List,project.SelectedPreset,
+            project.ChosenVariants,project.BodyChoice,project.ManualUpdateMods,project.CyberpunkImports,project.SnapshotReceipts});
+    }
     internal P2PSession BeginDeferred(GeneralModState state,System.Collections.Generic.IEnumerable<string> ids,bool lifecycle=false,string exportPreset=null,bool exportAllPresets=false,bool compareBeforePack=false,bool modsOnly=false){
         if(modsOnly&&!compareBeforePack)throw new ArgumentException("O envio simples exige comparação inicial.");
         if(compareBeforePack&&!lifecycle)throw new ArgumentException("A comparação requer o protocolo atual.");
@@ -42,6 +47,7 @@ internal sealed partial class P2PService {
         if(compareBeforePack){
             session.OfferSource=Safe.Json.Deserialize<GeneralModState>(Safe.Json.Serialize(state));
             session.OfferSource.TemplateId=state.TemplateId;session.OfferSource.ProjectName=state.ProjectName;
+            session.OfferFingerprint=OfferFingerprint(session.OfferSource);
         }
         string folder=Folder(session);
         if(!String.IsNullOrEmpty(state.Destination)&&Path.GetFullPath(folder).StartsWith(Path.GetFullPath(state.Destination).TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException("A transferência deve ficar fora da pasta do jogo.");
@@ -114,7 +120,7 @@ internal sealed partial class P2PService {
             if(!File.Exists(zip)&&File.Exists(part)){
                 if(new FileInfo(part).Length!=session.Size||!preparedHere&&SnapshotVerification.Hash(part,checkpoint)!=session.PayloadHash)
                     throw new IOException("Preparação interrompida divergente; preservada.");
-                File.Move(part,zip);
+                PromoteVerifiedPack(part,zip,checkpoint);
             }else if(!File.Exists(zip)||new FileInfo(zip).Length!=session.Size||SnapshotVerification.Hash(zip,checkpoint)!=session.PayloadHash)
                 throw new IOException("O pacote preparado foi alterado ou removido. Preserve os registros.");
             lock(session){
@@ -131,6 +137,19 @@ internal sealed partial class P2PService {
             }
         }catch(Exception ex){session.Stage=null;if(!disposed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}throw;}
         finally{session.SyncProgress=null;}
+    }
+    // The transport or an indexer may briefly hold a read handle without
+    // delete sharing. Retry the rename only, never rebuild or overwrite a ZIP.
+    internal static void PromoteVerifiedPack(string part,string zip,Action checkpoint){
+        for(int attempt=0;;attempt++){
+            try{File.Move(part,zip);return;}
+            catch(IOException ex){
+                int error=ex.HResult&65535;
+                if(attempt>=6||(error!=32&&error!=33))throw;
+                System.Threading.Thread.Sleep(40<<attempt);
+                checkpoint();
+            }
+        }
     }
     internal InstalledSnapshotManifest InspectForTransfer(P2PSession session,
         Func<Func<string,string,string,bool>,InstalledSnapshotManifest> inspect){

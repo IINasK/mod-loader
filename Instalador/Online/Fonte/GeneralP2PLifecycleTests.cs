@@ -222,6 +222,7 @@ internal static class GeneralP2PLifecycleTests {
             CyberpunkSync(root,helper,checks);
             DirtyModsOnly(root,helper,checks);
             CleanInvitation(root,helper,checks);
+            LateConflict(root,helper,checks);
             InterruptedOffer(root,helper,checks);
             Safe.WriteJson(Path.Combine(root,"resultado-p2p-sync.json"),new{Passed=true,Tests=checks});
         }catch(Exception ex){
@@ -481,6 +482,35 @@ internal static class GeneralP2PLifecycleTests {
         }
     }
 
+    static void LateConflict(string parent,string helper,List<string> checks){
+        string root=Directory.CreateDirectory(Safe.In(parent,"late")).FullName;
+        var source=Source(root,"h","late.txt","host");
+        var state=source.Item1;
+        string target=Target(root,"r"),data=Safe.In(root,"data"),local=Safe.In(target,"mods/late.txt");
+        using(var receiver=Service(root,"b",data,helper))
+        using(var host=Service(root,"a",source.Item2,helper)){
+            host.SetPreparationState(state);
+            var sent=host.BeginDeferred(state,state.List.Mods.Select(m=>m.Id),true,compareBeforePack:true,modsOnly:true);
+            var incoming=receiver.Accept(host.Invitation(sent),target,true,autoSyncOnClean:true);
+            ConnectTo(receiver,host);
+            Wait(()=>receiver.HasSyncChoice(incoming),"Missing clean-game consent.");
+            File.WriteAllText(local,"local");
+            Wait(()=>incoming.Error!=null&&incoming.Stage==null,"A new local file should require review.");
+            Check(checks,incoming.ReceiveOptions.NeedsReview&&!incoming.Completed&&!incoming.SyncBackupAvailable&&
+                File.ReadAllText(local)=="local","A late conflict stops installation without silently creating a backup.");
+            receiver.RetryInstalled(incoming,target,new P2PReceiveOptions{UseHostVersions=true,BackupUpdates=true});
+            Wait(()=>{
+                if(incoming.Error!=null||sent.Error!=null)throw new IOException(incoming.Error??sent.Error);
+                return sent.Completed&&incoming.Completed;
+            },"The reviewed replacement did not complete.");
+            Check(checks,incoming.SyncBackupAvailable&&File.ReadAllText(local)=="host","Explicit consent backs up the late file.");
+            var installer=new InstalledSnapshotInstaller(target,data,Catalog,true);
+            installer.RestoreSyncBackup(incoming.ReceiptId);
+            Check(checks,File.ReadAllText(local)=="local"&&!installer.HasSyncBackup(incoming.ReceiptId),
+                "Restoring the late file consumes its backup.");
+        }
+    }
+
     static void InterruptedOffer(string parent,string helper,List<string> checks){
         string root=Directory.CreateDirectory(Safe.In(parent,"resume")).FullName;
         var source=Source(root,"h","ping.txt","ping");
@@ -517,6 +547,14 @@ internal static class GeneralP2PLifecycleTests {
                 lock(incoming)incoming.AutoInstall=false;
                 receiver.ChooseIncoming(incoming,true).GetAwaiter().GetResult();
                 Wait(()=>host.DeferredPrepared(sent)&&sent.Stage==null,"Retry did not finish preparing the text file.");
+                Wait(()=>{
+                    var status=receiver.TransferStatus(incoming);
+                    return status.PackIndexed&&status.Percent==99;
+                },"An indexed ZIP without a consumed ready message did not expose download progress.");
+                receiver.Pause(incoming);
+                Check(checks,incoming.Paused&&incoming.PayloadHash==null&&incoming.Size==0&&incoming.ReceiptId==null,
+                    "Early progress allows pausing but never authorizes installation.");
+                receiver.Pause(incoming);
                 hash=sent.PayloadHash;
                 Check(checks,receiver.SnapshotSessions().Single()==incoming&&host.HasSyncChoice(sent),
                     "The receiver can continue on the same invitation after the host retries.");
@@ -631,6 +669,7 @@ internal static class GeneralP2PLifecycleTests {
         WriteSyncFile(receiverGame,unknown,"return true");
         WriteSyncFile(receiverGame,settings,"return { local_value = 7 }");
         WriteSyncFile(receiverGame,receiverOnly,"receiver-only mod");
+        WriteSyncFile(hostGame,"archive/pc/mod/host-only.archive","host-only mod");
         WriteSyncFile(hostGame,same,"same outside package");
         WriteSyncFile(receiverGame,same,"same outside package");
         WriteSyncFile(hostGame,different,"host file");
@@ -655,6 +694,7 @@ internal static class GeneralP2PLifecycleTests {
             Check(checks,sent.Error==null,"The host's files pass the installed-mod comparison.");
             receiver.ChooseIncoming(accepted,false,review=>{
                 Check(checks,review.Different.Contains("Shared")&&review.GeneratedConfigs.Length==0&&
+                    !review.Extras.Single(extra=>extra.HostOnlyCount==1).CanBackup&&
                     review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==receiverOnly)).CanBackup&&
                     !review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==unknown)).CanBackup&&
                     review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==different)).Different&&
@@ -715,6 +755,8 @@ internal static class GeneralP2PLifecycleTests {
                 File.ReadAllText(Safe.In(receiverGame,different))=="receiver file",
                 "Only the checked extra is backed up; saves, presets, settings and shared/existing conflicts stay untouched.");
             var differences=receiver.ReadSyncDifferences(backup);
+            Check(checks,backup.SyncHostFilesDifferent==1&&differences.Any(item=>item.Kind=="missing"&&item.Mod=="NightCoop"),
+                "A file only on the host remains visible as a divergence without sharing its path.");
             Check(checks,differences.Any(item=>item.Path==unknown)&&differences.Any(item=>item.Path==different)&&
                 !differences.Any(item=>item.Path==receiverOnly)&&backup.SyncLocalExtrasKept==2,
                 "The receiver can see the remaining paths after completion.");

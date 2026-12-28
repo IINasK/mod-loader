@@ -43,6 +43,17 @@ internal static class GeneralP2PAutomaticTests {
         string interruptedId;
         using(var sender=new P2PService(Path.Combine(root,"sender"),Path.Combine(root,"send-files"),true))using(var receiver=new P2PService(Path.Combine(root,"receiver"),Path.Combine(root,"receive-files"),true)){
             sender.EnableInstalledReceive(catalog,data,true);receiver.EnableInstalledReceive(catalog,receivedData,true);sender.Start(_=>{},helper);receiver.Start(_=>{},helper);
+            var previewSession=new P2PSession{Sender=true,Lifecycle=true,Recipients=new[]{new P2PRecipient()}};
+            int polls=0;
+            bool canceled=false;
+            try{
+                SnapshotVerification.Hash(Safe.In(game,"mods/test.txt"),()=>{
+                    if(++polls==2)previewSession.Recipients[0].Phase="discarded";
+                    sender.CheckPreviewActive(previewSession);
+                });
+            }catch(OperationCanceledException){canceled=true;}
+            check(canceled&&polls==2&&!previewSession.Completed&&!previewSession.Discarded,
+                "A remote discard cancels an active preview hash before the host closes the transfer.");
             int hostChoices=0,receivedSounds=0,hostFinished=0;
             sender.Notice=complete=>{if(complete)System.Threading.Interlocked.Increment(ref hostFinished);else System.Threading.Interlocked.Increment(ref hostChoices);};
             receiver.Notice=complete=>{if(complete)System.Threading.Interlocked.Increment(ref receivedSounds);};
@@ -153,6 +164,7 @@ internal static class GeneralP2PAutomaticTests {
                         "The per-invite approval folders are cleaned after the transfer.");
                     check(receivedSounds==2&&hostFinished==1,"Download, installation and confirmed send signal completion once per milestone.");
                     var imported=libraryReceived.Load(libraryReceived.Read().Projects.Single());
+                    CheckProjectPreview(receiver.InstalledManifest(accepted),check);
                     var mod=imported.List.Mods.Single(item=>item.Id=="fixture");
                     check(imported.SelectedPreset=="shared-preset"&&imported.List.Presets.Count==2&&
                         imported.List.Presets.Single(preset=>preset.Id=="other-preset").ModIds.SequenceEqual(new[]{"other"})&&
@@ -208,25 +220,46 @@ internal static class GeneralP2PAutomaticTests {
                 System.Threading.Interlocked.Increment(ref declined);
                 return Task.FromResult(false);
             };
-            var fallback=sender.BeginDeferred(state,new[]{"fixture"},true,compareBeforePack:true);
+            var fallback=sender.BeginDeferred(state,new[]{"fixture"},true,exportAllPresets:true,compareBeforePack:true,modsOnly:true);
             sender.ArmConnectionDiagnostic(fallback.Id,true);
-            var fallbackReceive=receiver.Accept(sender.Invitation(fallback),target,true);
+            receiver.ArmConnectionDiagnostic(fallback.Id,false);
+            string fallbackTarget=Directory.CreateDirectory(Path.Combine(root,"fallback")).FullName;
+            File.WriteAllText(Safe.In(fallbackTarget,".fixture-only"),"test");
+            var fallbackReceive=receiver.Accept(sender.Invitation(fallback),fallbackTarget,true);
             Wait(()=>declined==1,"A known friend did not request approval for the new invitation.").GetAwaiter().GetResult();
             Wait(()=>receiver.TransferStatus(fallbackReceive).HostDecision==P2PService.HostDeclined,
                 "The receiver did not receive the explicit host rejection.").GetAwaiter().GetResult();
+            Wait(()=>receiver.GetConnectionDiagnostic(fallback.Id).Phase==P2PService.HostDeclined,
+                "The receiver diagnostic did not record the explicit rejection.").GetAwaiter().GetResult();
             check(declined==1&&fallback.Recipients.Length==0&&fallback.PayloadHash==null,"Declining stops transfer and does not repeat the request.");
             var reply=P2PInvite.Decode(receiver.Invitation(fallbackReceive));
             string valid=reply.Encode();
             reply.ManifestHash=new string('d',64);
             bool rejected=false;
             try{sender.Authorize(reply.Encode());}catch(IOException){rejected=true;}
-            check(rejected&&fallback.Recipients.Length==0,"Manual fallback requires the correct invitation secret.");
+            receiver.ObserveConnectionDiagnostics(DateTime.UtcNow);
+            check(rejected&&fallback.Recipients.Length==0&&receiver.GetConnectionDiagnostic(fallback.Id).Phase==P2PService.HostDeclined,
+                "A reply without the correct invitation secret cannot supersede the refusal.");
             sender.Authorize(valid);sender.Authorize(valid);
             check(fallback.Recipients.Length==1&&fallback.Recipients[0].Device==receiver.Engine.Device,"Copy reply authorizes only this recipient and is idempotent.");
             check(sender.GetConnectionDiagnostic(fallback.Id).Phase==P2PService.HostApproved,
                 "Explicit approval after declining supersedes the earlier refusal in the host diagnostic.");
-            sender.CancelSend(fallback);
-            receiver.PreserveInterrupted(fallbackReceive);
+            Wait(()=>receiver.HasSyncPreview(fallbackReceive)&&receiver.GetConnectionDiagnostic(fallback.Id).Phase=="connected"&&
+                receiver.TransferStatus(fallbackReceive).HostDecision==P2PService.HostApproved,
+                "The receiver did not recognize the signed approval after declining.").GetAwaiter().GetResult();
+            receiver.ChooseIncoming(fallbackReceive,true).GetAwaiter().GetResult();
+            Wait(()=>fallback.Completed||fallbackReceive.Error!=null||fallback.Error!=null||fallbackReceive.ProjectError!=null,
+                "The manually approved transfer did not finish.").GetAwaiter().GetResult();
+            if(fallbackReceive.Error!=null||fallback.Error!=null||fallbackReceive.ProjectError!=null)
+                throw new IOException(fallbackReceive.Error??fallback.Error??fallbackReceive.ProjectError);
+            var sentStatus=sender.TransferStatus(fallback);
+            var receivedStatus=receiver.TransferStatus(fallbackReceive);
+            check(fallbackReceive.Completed&&fallbackReceive.ListImported&&fallback.Recipients.Single().Phase=="installed"&&
+                sentStatus.Recipients.Single().Finished&&sentStatus.Percent==100&&receivedStatus.Percent==100&&
+                receivedStatus.HostDecision!=P2PService.HostDeclined&&sender.GetConnectionDiagnostic(fallback.Id).Phase==P2PService.HostApproved&&
+                receiver.GetConnectionDiagnostic(fallback.Id).Phase=="connected"&&
+                File.ReadAllText(Safe.In(fallbackTarget,"mods/test.txt"))=="automatic acceptance",
+                "After the receipt, both cards and diagnostics reflect the approved, installed and saved project.");
             var second=sender.BeginDeferred(state,new[]{"fixture"});second.Automatic=false;string previous=sender.Invitation(second);var incoming=receiver.Accept(previous,target,true);
             check(sender.UpgradeInvitation(second)&&sender.Invitation(second)!=previous,"Unbound legacy invitations upgrade to automatic acceptance and display an updated code.");
             var upgraded=receiver.Accept(sender.Invitation(second),target,true);check(Object.ReferenceEquals(upgraded,incoming)&&incoming.Automatic,"Receiver upgrades its existing pending session when the updated invitation is pasted, without duplicate files.");
@@ -254,6 +287,21 @@ internal static class GeneralP2PAutomaticTests {
                 "Restart recovers the temporary device pause without resuming a user-paused transfer.");
         }
         Safe.WriteJson(Path.Combine(root,"resultado-p2p-automatic.json"),new{Passed=true,Tests=checks,LoopbackOnly=true,RealGameTouched=false});return checks.Count;
+    }
+    static void CheckProjectPreview(InstalledSnapshotManifest preview,Action<bool,string> check){
+        string json=Safe.Json.Serialize(preview);
+        P2PService.VerifyExactContents(preview,Safe.Json.Deserialize<InstalledSnapshotManifest>(json));
+        Action<Action<InstalledSnapshotManifest>,string> reject=(edit,message)=>{
+            var changed=Safe.Json.Deserialize<InstalledSnapshotManifest>(json);
+            edit(changed);
+            bool rejected=false;
+            try{P2PService.VerifyExactContents(preview,changed);}catch(IOException){rejected=true;}
+            check(rejected,message);
+        };
+        reject(changed=>changed.Project.Presets.Reverse(),"Changing preset order invalidates the approved preview.");
+        reject(changed=>changed.Project.Mods.Single(mod=>mod.Id=="other").Name="Edited",
+            "Changes to catalog-only mods invalidate the preview despite identical installed files.");
+        reject(changed=>changed.ProjectName="Edited","The approved project name cannot be replaced in transit.");
     }
     static async Task Wait(Func<bool> ready,string failure){var watch=Stopwatch.StartNew();while(!ready()){if(watch.ElapsedMilliseconds>65000)throw new IOException(failure);await Task.Delay(50);}}
     static void Capture(Form form,string file){using(var bitmap=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(bitmap,new Rectangle(Point.Empty,bitmap.Size));bitmap.Save(file);}}

@@ -287,7 +287,14 @@ internal sealed partial class P2PService {
             if(!sessions.TryGetValue(attempt.Folder,out session)||session.Discarded)continue;
             if(session.Paused||session.Held||session.RecoveryPending)continue;
             string phase=attempt.Report.Phase;
-            if(phase=="local_failure"||phase==HostDeclined||session.Completed&&phase=="connected")continue;
+            if(phase=="local_failure"||session.Completed&&phase=="connected")continue;
+            string decision=null;
+            if(!attempt.Sender&&session.CompareBeforePack&&!session.Completed&&session.Phase==null&&session.PayloadHash==null)
+                decision=ReadHostDecision(session,Engine.Device);
+            // A manual reply can be approved later. Only a signed decision or
+            // verified transfer progress supersedes the receiver's refusal.
+            if(phase==HostDeclined&&!session.Completed&&session.Phase==null&&session.PayloadHash==null&&
+                (attempt.Sender||decision!=HostApproved&&!HostAcknowledgedChoice(decision)))continue;
             // Approval is not proof that the host could prepare the selected files.
             if(attempt.Sender&&session.CompareBeforePack&&session.Recipients.Length>0&&
                 !session.Completed&&session.PayloadHash==null&&session.Error!=null){
@@ -301,12 +308,8 @@ internal sealed partial class P2PService {
                 if(phase!=HostApproved)ConnectionDiagnosticPhase(session.Id,HostApproved);
                 continue;
             }
-            string decision=null;
-            if(!attempt.Sender&&session.CompareBeforePack&&!session.Completed&&session.Phase==null&&session.PayloadHash==null){
-                decision=ReadHostDecision(session,Engine.Device);
-                if(decision==HostPreparationFailed||decision==HostDeclined){
-                    ConnectionDiagnosticPhase(session.Id,decision);continue;
-                }
+            if(decision==HostPreparationFailed||decision==HostDeclined){
+                ConnectionDiagnosticPhase(session.Id,decision);continue;
             }
             if(!attempt.Sender&&(session.Completed||session.Phase!=null||
                 (session.CompareBeforePack&&(session.PayloadHash!=null||HasSyncPreview(session))))){
