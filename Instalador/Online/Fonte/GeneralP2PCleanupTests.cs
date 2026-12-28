@@ -13,6 +13,7 @@ internal static class GeneralP2PCleanupTests {
         var checks=new List<string>();Action<bool,string> check=(ok,label)=>{if(!ok)throw new IOException(label);checks.Add(label);};
         try {
             OfflineSenders(root,check);
+            InterruptedDiscard(root,check);
             AbandonedPreparation(root,check);
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
@@ -35,6 +36,32 @@ internal static class GeneralP2PCleanupTests {
         Directory.CreateDirectory(Safe.In(folder,".stfolder"));return folder;
     }
     static void Persist(P2PService service){Safe.WriteJson(Safe.In(service.Root,"sessions.json"),service.Sessions);}
+    static void InterruptedDiscard(string root,Action<bool,string> check){
+        string home=Safe.In(root,"discard-home"),store=Safe.In(root,"discard-data");
+        var incoming=Session(false,false,true);
+        incoming.ModsOnly=true;
+        string folder,other,outgoing;
+        using(var service=new P2PService(home,store,true)){
+            var keep=Session(false,false,true);
+            var canceled=Session(true,false,true);
+            service.Sessions.AddRange(new[]{incoming,keep,canceled});
+            folder=Payload(service,incoming);
+            other=Payload(service,keep);
+            outgoing=Payload(service,canceled);
+            service.CancelSend(canceled);
+            using(File.OpenRead(Safe.In(folder,"pack.zip.part"))){
+                service.DiscardIncoming(incoming);
+                check(incoming.Discarded&&incoming.CleanupPending&&Directory.Exists(folder),
+                    "An open partial file defers cleanup but does not cancel the discard decision.");
+            }
+        }
+        using(var reopened=new P2PService(home,store,true,true)){
+            var restored=reopened.SnapshotSessions().Single(s=>s.Id==incoming.Id);
+            check(restored.Discarded&&!restored.CleanupPending&&!restored.RecoveryPending&&!Directory.Exists(folder)&&!Directory.Exists(outgoing)&&
+                File.Exists(Safe.In(other,"pack.zip.part")),"Restart cleans a previously locked discard and keeps other partial downloads.");
+        }
+    }
+
     static void OfflineSenders(string root,Action<bool,string> check) {
         string privateRoot=Safe.In(root,"sender"),store=Safe.In(root,"transfers");
         var done=Session(true,true);done.Paused=true;done.Held=true;
@@ -218,6 +245,19 @@ internal static class GeneralP2PCleanupTests {
             chooseVersion:change=>true,receivingP2P:true,syncBackup:backup);
         Func<string[]> archives=()=>Directory.GetFiles(data,"*.zip",SearchOption.AllDirectories);
         var observations=new List<long>();
+        string damaged=pack("corrupt"),expected=Safe.Hash(damaged);
+        using(var input=new FileStream(damaged,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+            long offset=input.Length/2;
+            input.Position=offset;
+            int value=input.ReadByte();
+            input.Position=offset;
+            input.WriteByte((byte)(value^1));
+        }
+        bool rejected=false;
+        try{installer.Install(damaged,expected,null,chooseVersion:change=>true,receivingP2P:true);}
+        catch(IOException ex){rejected=ex.Message.Contains("não corresponde ao convite");}
+        check(rejected&&File.ReadAllText(path)=="before"&&!File.Exists(Safe.In(game,"mods/added.txt"))&&archives().Length==0,
+            "A one-bit transfer error fails package verification before any write or backup.");
         string first=pack("1");
         receive(first,null);
         check(archives().Length==0&&!Directory.GetFiles(data,"*.bin",SearchOption.AllDirectories).Any(),

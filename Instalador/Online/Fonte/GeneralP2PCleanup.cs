@@ -14,15 +14,18 @@ internal sealed partial class P2PService {
 
     void TryCleanupCompletedTransfer(P2PSession session) {
         lock(session)lock(startGate) {
-            if(disposed||session.Mode!="installed-zip"||!session.Completed||session.Stage!=null||
+            // A confirmed discard is durable even when Windows has the partial
+            // download open. Retry releasing its transport, never its installation.
+            bool discard=session.Discarded&&!session.Completed;
+            if(disposed||session.Mode!="installed-zip"||(!session.Completed&&!discard)||session.Stage!=null||
                 session.NextCleanupUtc>DateTime.UtcNow)return;
-            if(!session.Sender&&session.ModsOnly&&session.Phase!="installed")return;
-            if(session.Sender&&session.Lifecycle&&
+            if(!discard&&!session.Sender&&session.ModsOnly&&session.Phase!="installed")return;
+            if(!discard&&session.Sender&&session.Lifecycle&&
                 (session.Recipients.Length==0||session.Recipients.Any(peer=>!Terminal(peer.Phase))))return;
-            if(!session.Sender&&(installedCatalog==null||installedData==null||session.ReceiptId==null))return;
-            bool mayRelease=session.Lifecycle||session.Sender||session.TransportReleased;
-            bool transport=mayRelease&&Directory.Exists(Folder(session));
-            bool installation=!session.Sender&&!session.InstallArtifactsCleaned;
+            if(!discard&&!session.Sender&&(installedCatalog==null||installedData==null||session.ReceiptId==null))return;
+            bool mayRelease=discard||session.Lifecycle||session.Sender||session.TransportReleased;
+            bool transport=mayRelease&&(Directory.Exists(Folder(session))||discard&&!session.TransportReleased);
+            bool installation=!discard&&!session.Sender&&!session.InstallArtifactsCleaned;
             if(!transport&&!installation&&!session.CleanupPending)return;
             FileStream offlineLease=null;
             try {
@@ -32,7 +35,7 @@ internal sealed partial class P2PService {
                     // Never remove a shared folder while another app instance owns it.
                     string lease=Safe.In(home,"engine.lock");Safe.NoLinks(lease);
                     try{offlineLease=new FileStream(lease,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
-                    catch(IOException){return;}
+                    catch(IOException){if(discard)throw;return;}
                 }
                 InstalledSnapshotInstaller installer=null;
                 if(installation) {
@@ -42,7 +45,10 @@ internal sealed partial class P2PService {
                 if(transport) {
                     ValidateCleanupTarget(session);
                     if(Engine.Running)CleanupTransport(session,false);
-                    else P2PPack.DeleteSnapshot(Folder(session),0);
+                    else {
+                        if(discard)CloseHostDecision(session);
+                        P2PPack.DeleteSnapshot(Folder(session),0);
+                    }
                     session.TransportReleased=true;
                 }
                 if(installation) {

@@ -113,6 +113,72 @@ internal static class GeneralP2PWanTests {
             Thread.Sleep(75);
         }
     }
+    static long InterruptReceiver(string root,string helper,GeneralModState state,FixedCatalog catalog,
+        FixedFile largeFile,bool cancel,Action<bool,string> check){
+        Directory.CreateDirectory(root);
+        string target=OnlineTests.Fixture(root,"b"),data=Safe.In(root,"rd");
+        string file=Safe.In(target,largeFile.Path);
+        var preset=GeneralPresetProfiles.Selected(state);
+        Func<P2PService> open=()=>{
+            var peer=new P2PService(Safe.In(root,"r"),Safe.In(root,"in"),true,true);
+            peer.EnableInstalledReceive(catalog,data,true);
+            return peer;
+        };
+        using(var host=new P2PService(Safe.In(root,"h"),Safe.In(root,"out"),true)){
+            host.EnableInstalledReceive(catalog,Safe.In(root,"hd"),true);
+            host.SetPreparationState(state);
+            host.Start(_=>{},helper);
+            using(var link=new Link(host.Engine.ListenPort)){
+                var sent=host.BeginDeferred(state,preset.ModIds,true,preset.Id,true,true,true);
+                string folder;
+                using(var receiver=open()){
+                    receiver.Start(_=>{},helper);
+                    var incoming=receiver.Accept(host.Invitation(sent),target,true,autoSyncOnClean:true);
+                    folder=receiver.Folder(incoming);
+                    receiver.Engine.ConfigurePeer(host.Engine.Device,link.Address);
+                    Wait(()=>{
+                        if(sent.Error!=null||incoming.Error!=null)throw new IOException(sent.Error??incoming.Error);
+                        return sent.Size>0;
+                    },"prepare interruption");
+                    long start=link.Bytes;
+                    Wait(()=>link.Bytes-start>sent.Size/2,"receive half");
+                    check(link.Bytes-start<sent.Size&&!incoming.Completed&&!File.Exists(file)&&
+                        Directory.GetFiles(folder).Any(path=>Path.GetFileName(path).Contains("pack.zip")&&new FileInfo(path).Length>0),
+                        "The receiver has a partial payload and nothing installed.");
+                    if(cancel){
+                        receiver.DiscardIncoming(incoming);
+                        Wait(()=>sent.Completed&&sent.Recipients.Single().Phase=="discarded"&&
+                            !Directory.Exists(host.Folder(sent))&&!Directory.Exists(folder),"cancel and acknowledge");
+                    }
+                }
+                long restart=link.Bytes;
+                using(var reopened=open()){
+                    var pending=reopened.SnapshotSessions().Single();
+                    check(pending.Id==sent.Id,"Restart preserves the transfer identity.");
+                    if(cancel){
+                        check(pending.Discarded&&!pending.RecoveryPending&&!Directory.Exists(folder)&&!File.Exists(file),
+                            "Cancellation leaves no downloaded payload and does not offer recovery.");
+                        return 0;
+                    }
+                    check(pending.RecoveryPending&&!pending.Completed&&Directory.Exists(folder),"A partial ZIP offers recovery.");
+                    reopened.PreserveInterrupted(pending);
+                    reopened.Start(_=>{},helper);
+                    reopened.Engine.ConfigurePeer(host.Engine.Device,link.Address);
+                    reopened.RetryInstalled(pending,target);
+                    Wait(()=>{
+                        if(pending.Error!=null||sent.Error!=null)throw new IOException(pending.Error??sent.Error);
+                        return sent.Completed&&pending.Completed;
+                    },"finish partial download after restart");
+                    long transferred=link.Bytes-restart;
+                    check(transferred>0&&transferred<sent.Size&&Safe.Hash(file)==largeFile.Sha256&&sent.PayloadHash==pending.PayloadHash,
+                        "Restart reuses verified blocks. Bytes after restart: "+transferred+" / "+sent.Size);
+                    Wait(()=>!Directory.Exists(host.Folder(sent))&&!Directory.Exists(folder),"cleanup after restart");
+                    return transferred;
+                }
+            }
+        }
+    }
+
     internal static void Run(string parent,string helper){
         string root=OnlineTests.NestedRoot(parent,"wan");
         Safe.NoLinks(root);
@@ -138,6 +204,13 @@ internal static class GeneralP2PWanTests {
             string local=Safe.In(source,file.Path);
             Directory.CreateDirectory(Path.GetDirectoryName(local));
             File.WriteAllBytes(local,file==largeFile?bytes:System.Text.Encoding.UTF8.GetBytes("test "+file.Path));
+        }
+        long resumedBytes;
+        try{
+            resumedBytes=InterruptReceiver(Safe.In(root,"retry"),helper,state,catalog,largeFile,false,check);
+            InterruptReceiver(Safe.In(root,"cancel"),helper,state,catalog,largeFile,true,check);
+        }catch(Exception ex){
+            Safe.WriteJson(Safe.In(root,"resultado-recovery.json"),new{Passed=false,Tests=checks,Error=ex.ToString()});throw;
         }
         var store=new GeneralProjectStore(Safe.In(root,"saved"));
         using(var host=new P2PService(Safe.In(root,"h"),Safe.In(root,"out"),true))
@@ -222,7 +295,7 @@ internal static class GeneralP2PWanTests {
                     step("complete");
                 }catch(Exception ex){step(ex.Message);throw;}
                 Safe.WriteJson(Safe.In(root,"resultado-wan.json"),new{Passed=true,Tests=checks,LoopbackOnly=true,
-                    TrafficAtSecondCut=bytesAtCut,ZipBytes=zipSize,Approvals=prompts,Installed=installed.Length,CatalogItems=ids.Length,
+                    TrafficAtSecondCut=bytesAtCut,ZipBytes=zipSize,BytesAfterRestart=resumedBytes,Approvals=prompts,Installed=installed.Length,CatalogItems=ids.Length,
                     Milliseconds=clock.ElapsedMilliseconds,DownstreamBytes=link.Bytes,Connections=link.Connections});
             }
         }

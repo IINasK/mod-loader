@@ -224,11 +224,10 @@ internal sealed partial class P2PService : IDisposable {
     }
     void CleanCanceledSend(P2PSession session){
         lock(startGate){
-            Engine.RemoveFolder(session.Id);
-            if(session.Stage!=null)return;
+            if(session.Stage!=null){Engine.RemoveFolder(session.Id);return;}
+            TryCleanupCompletedTransfer(session);
+            if(!session.TransportReleased||session.CleanupPending)return;
             foreach(var recipient in session.Recipients)CloseReceipt(session,recipient.Device);
-            CloseHostDecision(session);
-            P2PPack.DeleteSnapshot(Folder(session));
             ForgetSession(session);
         }
     }

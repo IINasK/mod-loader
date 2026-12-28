@@ -647,9 +647,7 @@ internal sealed partial class P2PService {
             session.Error=null;
             SetPhase(session,"discarded");
             ForgetSyncDifferences(session);
-            if(Engine.Running)Engine.RemoveFolder(session.Id);
-            CloseHostDecision(session);
-            P2PPack.DeleteSnapshot(Folder(session));
+            TryCleanupCompletedTransfer(session);
         }
     }
 
