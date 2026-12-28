@@ -13,6 +13,7 @@ internal static class GeneralP2PCleanupTests {
         var checks=new List<string>();Action<bool,string> check=(ok,label)=>{if(!ok)throw new IOException(label);checks.Add(label);};
         try {
             OfflineSenders(root,check);
+            AbandonedPreparation(root,check);
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
             Safe.WriteJson(Safe.In(root,"resultado-p2p-cleanup.json"),new{Passed=true,Checks=checks,RealGameTouched=false,NetworkUsed=false});
@@ -74,6 +75,42 @@ internal static class GeneralP2PCleanupTests {
             check(!Directory.Exists(locked)&&!completed.CleanupPending&&!reopened.Engine.Running,"A background retry finishes cleanup after releasing the ZIP, without reopening sharing or starting the helper.");
             reopened.CleanupCompletedTransfers();
             check(!Directory.Exists(completedPath),"Repeated cleanup is idempotent and does not recreate a completed transfer directory.");
+        }
+    }
+    static void AbandonedPreparation(string root,Action<bool,string> check) {
+        using(var service=new P2PService(Safe.In(root,"abandoned"),Safe.In(root,"abandoned-packs"),true)) {
+            var send=Session(true,false,true);
+            send.Deferred=send.Automatic=true;send.Size=0;
+            var first=new P2PRecipient{Device=Device,Phase="discarded"};
+            var last=new P2PRecipient{Device=Device.Replace('A','B')};
+            send.Recipients=new[]{first,last};
+            service.Sessions.Add(send);
+            var failures=new[]{new P2PVerificationFailure("fixture","Test","missing")};
+            var review=System.Threading.Tasks.Task.Run(()=>{
+                try{service.ReviewSnapshotProblems(send,failures,1);return false;}
+                catch(OperationCanceledException){return true;}
+            });
+            check(System.Threading.SpinWait.SpinUntil(()=>send.VerificationIssue!=null,3000)&&
+                !System.Threading.SpinWait.SpinUntil(()=>review.IsCompleted,300),
+                "Discarding one recipient does not interrupt preparation for a remaining friend.");
+            last.Phase="discarded";
+            check(System.Threading.SpinWait.SpinUntil(()=>review.IsCompleted,3000)&&review.GetAwaiter().GetResult()&&send.VerificationIssue==null,
+                "After the last recipient discards, the verification review releases the worker without a user decision.");
+
+            var folder=Directory.CreateDirectory(service.Folder(send)).FullName;
+            string part=Safe.In(folder,"pack.zip.part");
+            File.WriteAllText(part,"unfinished send");
+            send.PayloadHash=Safe.Hash(part);send.Size=new FileInfo(part).Length;send.Paused=true;
+            var worker=System.Threading.Tasks.Task.Run(()=>{
+                try{service.PrepareDeferred(send,null,null,null,false,null);return false;}
+                catch(OperationCanceledException){return true;}
+            });
+            check(System.Threading.SpinWait.SpinUntil(()=>worker.IsCompleted,3000)&&worker.GetAwaiter().GetResult()&&
+                send.Stage==null&&send.Error==null&&!File.Exists(Safe.In(folder,"ready.json")),
+                "A paused sender stops waiting when no recipient is left and never advertises an abandoned ZIP.");
+            send.Completed=true;
+            service.CleanupCompletedTransfers();
+            check(!Directory.Exists(folder),"The completed send can release its partial ZIP after every recipient discards.");
         }
     }
     static void ReceiverArtifacts(string root,Action<bool,string> check) {

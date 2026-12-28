@@ -193,7 +193,7 @@ internal sealed partial class P2PService {
                     OnlineDiagnostics.Record("p2p.preview.ready",null,"Comparação do anfitrião disponível.",
                         new{Id=DiagnosticId(session.Id),Files=preview.Files.Count,Milliseconds=elapsed.ElapsedMilliseconds});
                 }catch(Exception ex){
-                    if(!disposed&&!session.Discarded){session.Error=ex.Message;Save();}
+                    if(!disposed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}
                 }finally{session.SyncProgress=null;session.Stage=null;}
             });
             return false;

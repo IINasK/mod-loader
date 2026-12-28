@@ -40,6 +40,7 @@ internal static class GeneralP2PAutomaticTests {
         new GeneralModInstaller(game,Path.Combine(data,"Instalacoes")).Install(otherArchive,"other/default/0/"+otherSource,_=>{});
         new GeneralModInstaller(game,Path.Combine(data,"Instalacoes")).Install(archive,"fixture/default/0/"+archive,_=>{});File.Delete(archive);
         var library=new GeneralModLibrary(Path.Combine(root,"state.json"));library.Save(state);check(library.Load().Theme=="black","Black theme persists in project state.");var projects=new GeneralProjectStore(Path.Combine(root,"projects"));projects.SavePreferences("black","pt",null);check(projects.Read().Theme=="black","Black theme persists in the home preferences.");
+        string interruptedId;
         using(var sender=new P2PService(Path.Combine(root,"sender"),Path.Combine(root,"send-files"),true))using(var receiver=new P2PService(Path.Combine(root,"receiver"),Path.Combine(root,"receive-files"),true)){
             sender.EnableInstalledReceive(catalog,data,true);receiver.EnableInstalledReceive(catalog,receivedData,true);sender.Start(_=>{},helper);receiver.Start(_=>{},helper);
             int hostChoices=0,receivedSounds=0,hostFinished=0;
@@ -92,7 +93,17 @@ internal static class GeneralP2PAutomaticTests {
                     }
                     dialog.Hide();
                     receiver.ArmConnectionDiagnostic(sent.Id,false);
-                    accepted=receiver.Accept(offer,target,true);
+                    using(var together=new System.Threading.Barrier(2)){
+                        var requests=Enumerable.Range(0,2).Select(index=>Task.Run(()=>{
+                            if(!together.SignalAndWait(10000))throw new IOException("Simultaneous invitation test could not start.");
+                            return receiver.Accept(offer,target,true);
+                        })).ToArray();
+                        var answers=await Task.WhenAll(requests);
+                        accepted=answers[0];
+                        check(Object.ReferenceEquals(accepted,answers[1])&&receiver.SnapshotSessions().Length==1&&
+                            Safe.Json.Deserialize<List<P2PSession>>(File.ReadAllText(Path.Combine(receiver.Root,"sessions.json"))).Count==1,
+                            "Simultaneous attempts with the same invitation persist just one usable session.");
+                    }
                     receiver.ObserveConnectionDiagnostics(DateTime.UtcNow.AddSeconds(31));
                     var receiveReport=receiver.GetConnectionDiagnostic(accepted.Id);
                     string copied=Safe.Json.Serialize(receiveReport);
@@ -108,6 +119,9 @@ internal static class GeneralP2PAutomaticTests {
                         "The receiver did not see the pending host decision.");
                     check(!receiver.TransferStatus(accepted).Accepted&&!receiver.HasSyncPreview(accepted)&&sent.Recipients.Length==0,
                         "A verified receiver sees the host decision stage before the host authorizes any package.");
+                    check(Object.ReferenceEquals(accepted,receiver.Accept(offer,target,true))&&
+                        receiver.ConnectedPeers().Contains(sender.Engine.Device)&&hostChoices==1,
+                        "Pasting the same code while awaiting approval keeps the connection and single prompt.");
                     receiver.ObserveConnectionDiagnostics(DateTime.UtcNow.AddSeconds(60));
                     check(receiver.GetConnectionDiagnostic(accepted.Id).Phase==P2PService.HostWaiting,
                         "The decision stage supersedes a previous delay report.");
@@ -195,6 +209,7 @@ internal static class GeneralP2PAutomaticTests {
                 return Task.FromResult(false);
             };
             var fallback=sender.BeginDeferred(state,new[]{"fixture"},true,compareBeforePack:true);
+            sender.ArmConnectionDiagnostic(fallback.Id,true);
             var fallbackReceive=receiver.Accept(sender.Invitation(fallback),target,true);
             Wait(()=>declined==1,"A known friend did not request approval for the new invitation.").GetAwaiter().GetResult();
             Wait(()=>receiver.TransferStatus(fallbackReceive).HostDecision==P2PService.HostDeclined,
@@ -208,6 +223,8 @@ internal static class GeneralP2PAutomaticTests {
             check(rejected&&fallback.Recipients.Length==0,"Manual fallback requires the correct invitation secret.");
             sender.Authorize(valid);sender.Authorize(valid);
             check(fallback.Recipients.Length==1&&fallback.Recipients[0].Device==receiver.Engine.Device,"Copy reply authorizes only this recipient and is idempotent.");
+            check(sender.GetConnectionDiagnostic(fallback.Id).Phase==P2PService.HostApproved,
+                "Explicit approval after declining supersedes the earlier refusal in the host diagnostic.");
             sender.CancelSend(fallback);
             receiver.PreserveInterrupted(fallbackReceive);
             var second=sender.BeginDeferred(state,new[]{"fixture"});second.Automatic=false;string previous=sender.Invitation(second);var incoming=receiver.Accept(previous,target,true);
@@ -222,6 +239,19 @@ internal static class GeneralP2PAutomaticTests {
             sender.Pause(second);work.GetAwaiter().GetResult();check(second.PayloadHash!=null&&!second.Paused,"Sender can resume its paused preparation and finish the same pack.");
             Wait(()=>incoming.Completed||incoming.Error!=null,"Second automatic receive failed.").GetAwaiter().GetResult();check(incoming.Completed&&incoming.Error==null,"Second automatic session installs after resuming preparation.");
             Wait(()=>second.Completed&&!Directory.Exists(sender.Folder(second))&&!Directory.Exists(receiver.Folder(incoming)),"Second transfer did not clean temporary files.").GetAwaiter().GetResult();
+            var interrupted=receiver.Accept(sender.Invitation(sender.BeginDeferred(state,new[]{"fixture"},true,compareBeforePack:true)),target,true);
+            interruptedId=interrupted.Id;
+            receiver.Pause(interrupted);
+            receiver.Engine.Request("PATCH","config/devices/"+interrupted.Peer,new{paused=true});
+            check(Convert.ToBoolean(receiver.Engine.Get("config/devices/"+interrupted.Peer)["paused"]),
+                "A simulated interruption leaves the helper device paused during invitation refresh.");
+        }
+        using(var restarted=new P2PService(Path.Combine(root,"receiver"),Path.Combine(root,"receive-files"),true)){
+            restarted.Start(_=>{},helper);
+            var pending=restarted.SnapshotSessions().Single(session=>session.Id==interruptedId);
+            check(!Convert.ToBoolean(restarted.Engine.Get("config/devices/"+pending.Peer)["paused"])&&pending.Paused&&
+                Convert.ToBoolean(restarted.Engine.Get("config/folders/"+pending.Id)["paused"]),
+                "Restart recovers the temporary device pause without resuming a user-paused transfer.");
         }
         Safe.WriteJson(Path.Combine(root,"resultado-p2p-automatic.json"),new{Passed=true,Tests=checks,LoopbackOnly=true,RealGameTouched=false});return checks.Count;
     }

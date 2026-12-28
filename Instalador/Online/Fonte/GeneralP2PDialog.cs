@@ -765,14 +765,18 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
 
         static string IncomingPreparation(P2PSession session,P2PTransferStatus view){
             if(!session.CompareBeforePack||session.Sender)return "";
+            // The last host decision remains meaningful if the transport drops afterwards.
+            switch(view.HostDecision){
+                case P2PService.HostDeclined:return T("O anfitrião recusou o convite.","The host declined the invitation.");
+                case P2PService.HostPreparationFailed:return T("Falha no preparo. O anfitrião pode tentar novamente.","Preparation failed. The host can retry.");
+                case P2PService.HostSourceUnavailable:return T("O anfitrião precisa abrir o projeto de origem.","The host needs to open the source project.");
+                case P2PService.HostPreparationPaused:return T("Preparo pausado pelo anfitrião.","Preparation paused by the host.");
+            }
             if(view.Unavailable)return T("Serviço P2P indisponível. A escolha foi preservada.","P2P service unavailable. Your choice was saved.");
             if(!view.Connected)return T("Conexão perdida. A escolha foi preservada.","Connection lost. Your choice was saved.");
             switch(view.HostDecision){
                 case P2PService.HostPreparing:return T("O anfitrião está preparando o pacote…","The host is preparing the pack…");
-                case P2PService.HostPreparationFailed:return T("Falha no preparo. O anfitrião pode tentar novamente.","Preparation failed. The host can retry.");
-                case P2PService.HostSourceUnavailable:return T("O anfitrião precisa abrir o projeto de origem.","The host needs to open the source project.");
                 case P2PService.HostWaitingForTransfer:return T("Escolha recebida. Aguardando o canal de transferência…","Choice received. Waiting for the transfer channel…");
-                case P2PService.HostPreparationPaused:return T("Preparo pausado pelo anfitrião.","Preparation paused by the host.");
                 default:return T("Escolha enviada. Aguardando confirmação do anfitrião…","Choice sent. Waiting for the host to confirm…");
             }
         }
@@ -800,8 +804,8 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             bool awaiting=session.CompareBeforePack&&!session.Completed&&session.PayloadHash==null&&!owner.service.HasSyncChoice(session);
             bool preview=awaiting&&owner.service.HasSyncPreview(session);
             string remoteChoice=session.Sender?session.Recipients.Select(peer=>peer.SyncChoicePhase).FirstOrDefault():null;
-            bool waitingConnection=!session.Completed&&!session.Paused&&!view.RemotePaused&&session.Phase==null&&!preview&&remoteChoice==null&&
-                (!view.Connected||!view.Accepted);
+            bool waitingConnection=!session.Completed&&!session.Paused&&!view.RemotePaused&&session.Phase==null&&
+                (!view.Connected||!view.Accepted&&!preview&&remoteChoice==null);
             if(waitingConnection&&!waitingSince.HasValue)waitingSince=DateTime.UtcNow;
             if(!waitingConnection)waitingSince=null;
             bool delayed=view.HostDecision==null&&waitingSince.HasValue&&(DateTime.UtcNow-waitingSince.Value).TotalSeconds>=30;
@@ -813,11 +817,13 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 !session.Paused&&!view.RemotePaused&&!session.Held&&!session.RecoveryPending&&!prepared&&
                 session.Error==null&&session.Phase==null&&(!awaiting||!preview);
             bool comparingLocal=!session.Sender&&!prepared&&session.Phase==null&&scan!=null&&session.SyncMode!=0;
-            bool hostFailed=!session.Sender&&connectionView.HostDecision==P2PService.HostPreparationFailed;
+            bool hostBlocked=!session.Sender&&session.CompareBeforePack&&!prepared&&
+                (connectionView.HostDecision==P2PService.HostPreparationFailed||connectionView.HostDecision==P2PService.HostDeclined||
+                 connectionView.HostDecision==P2PService.HostSourceUnavailable||connectionView.HostDecision==P2PService.HostPreparationPaused);
             bool comparingRemote=session.Sender&&session.Error==null&&awaiting&&remoteChoice=="comparing"&&connectionView.Connected&&!connectionView.Unavailable;
             bool scanning=scan!=null||scanningHost||session.Sender&&awaiting&&!preview&&session.Stage!=null;
             string hostPreparation=IncomingPreparation(session,connectionView);
-            bool waitingForHost=!session.Sender&&session.CompareBeforePack&&!prepared&&session.Error==null&&
+            bool waitingForHost=!session.Sender&&session.CompareBeforePack&&!prepared&&session.Error==null&&view.Connected&&!view.Unavailable&&
                 !session.Held&&!session.RecoveryPending&&!session.Paused&&!view.RemotePaused&&
                 (!awaiting||session.SyncMode!=0||!preview&&(view.Accepted||view.HostDecision==P2PService.HostApproved));
 
@@ -827,9 +833,15 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             if(session.ModsOnly&&session.ModsOutsidePack>0)
                 installedMessage+=String.Format(T(" Itens só no catálogo: {0}."," Catalog-only items: {0}."),session.ModsOutsidePack);
             string differencesLink=T("Ver diferenças fora do pacote","View differences outside the pack");
+            // A discarded receipt ends transport, but does not confirm delivery.
+            int discarded=session.Sender&&session.Completed?session.Recipients.Count(peer=>peer.Phase=="discarded"):0;
             string message=session.Error??"";
-            if(hostFailed&&message.Length==0)message=hostPreparation;
+            if(hostBlocked&&message.Length==0)message=hostPreparation;
             if(session.Held||session.RecoveryPending)message=T("Arquivo preservado. Clique em Retomar quando quiser continuar.","File preserved. Click Resume when you are ready.");
+            else if(discarded>0)message=session.Recipients.Length==1
+                ?T("Seu amigo descartou o recebimento.","Your friend discarded the download.")
+                :String.Format(T("Instalações confirmadas: {0} · Recebimentos descartados: {1}","Confirmed installations: {0} · Discarded downloads: {1}"),
+                    session.Recipients.Count(peer=>peer.Phase=="installed"),discarded);
             else if(session.SyncBackupRestored&&message.Length==0)message=T("Arquivos anteriores restaurados.","Previous files restored.");
             else if(session.Completed&&message.Length==0)message=session.Sender?T("Envio concluído","Send complete")
                 :session.ProjectError??(ready?installedMessage
@@ -846,11 +858,11 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 T("O anfitrião está verificando os mods…","The host is checking the mods…");
             else if(message.Length==0&&waitingConnection&&(awaiting||prepared||session.Sender||!session.CompareBeforePack)){
                 if(view.Unavailable)message=T("Sem resposta do serviço P2P local. Reabra o Mod Loader se persistir.","Local P2P service unavailable. Reopen Mod Loader if this persists.");
+                else if(!view.Connected&&first!=null)message=T("Conexão perdida. Tentando reconectar…","Connection lost. Reconnecting…");
                 else if(view.HostDecision==P2PService.HostWaiting)message=T("Pedido recebido. Aguardando a decisão do anfitrião…",
                     "Request received. Waiting for the host to decide…");
                 else if(view.HostDecision==P2PService.HostApproved)message=T("Convite aceito. Finalizando a conexão…",
                     "Invitation accepted. Finishing the connection…");
-                else if(view.HostDecision==P2PService.HostDeclined)message=T("O anfitrião recusou o convite.","The host declined the invitation.");
                 else if(!session.Sender&&view.Connected)message=T("Conectado ao anfitrião. Aguardando resposta ao convite…",
                     "Connected to the host. Waiting for a reply to the invitation…");
                 else if(delayed)message=T("A conexão está demorando. Ainda tentando…","Connection is taking longer. Still trying…");
@@ -861,10 +873,13 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 if(session.Sender){
                     if(remoteChoice=="choice_sent")message=T("Seu amigo confirmou. Recebendo a seleção…","Your friend confirmed. Receiving the selection…");
                     else if(remoteChoice=="choice_failed")message=T("A escolha falhou no PC do seu amigo. Aguardando nova tentativa.","Your friend's choice failed. Waiting for them to retry.");
-                    else if(remoteChoice=="comparing")message=T("Seu amigo já escolheu como receber.","Your friend chose how to receive.");
+                    else if(remoteChoice=="comparing")message=T("Conferindo arquivos no PC do seu amigo…","Checking files on your friend's PC…");
                     else message=preview?T("Aguardando a escolha do amigo","Waiting for your friend's choice"):T("Conferindo mods do anfitrião","Checking the host's mods");
                 }
-                else if(session.SyncMode!=0)message=T("Aguardando a verificação do anfitrião","Waiting for the host to finish checking");
+                else if(view.RemotePaused)message=T("Pausado pelo amigo","Paused by friend");
+                else if(session.AutoSyncOnClean||session.SyncMode!=0)message=preview
+                    ?T("Conferindo os arquivos neste PC…","Checking files on this PC…")
+                    :T("Aguardando a verificação do anfitrião","Waiting for the host to finish checking");
                 else if(view.Accepted||preview)message=T("Conectado. Escolha as diferenças ou o pacote completo.","Connected. Choose differences or the full pack.");
                 else message=T("Aguardando conexão com o anfitrião","Waiting to connect to the host");
             }
@@ -883,7 +898,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             }
             detail.ForeColor=session.Error!=null||session.ProjectError!=null||view.Unavailable?GeneralStyle.Danger
                 :ready?(GeneralStyle.Dark?Color.PaleGreen:Color.DarkGreen):GeneralStyle.Foreground;
-            owner.tips.SetToolTip(detail,receivedConfigs.Length==0?message:message+"\n"+String.Join("\n",receivedConfigs.Take(10)));
+            SetHint(detail,receivedConfigs.Length==0?message:message+"\n"+String.Join("\n",receivedConfigs.Take(10)));
             var installing=!session.Sender&&session.Stage!=null&&session.Phase=="installing";
             var installProgress=session.InstallProgress;
             var entries=view.Recipients;
@@ -917,7 +932,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 :showingHost?HostPreparation(session.Sender?scan:(scanningHost?hostScan:null),awaiting,waitingForHost,connectionView)
                 :comparison??(showTransfer?activeTransfer??InstallingRecipient(entries)??entries[0]:null);
 
-            bool showProgress=shown!=null&&session.Error==null&&!hostFailed;
+            bool showProgress=shown!=null&&session.Error==null&&!hostBlocked&&discarded==0;
             bool canPause=showProgress&&showTransfer&&activeTransfer!=null&&!session.Completed&&!session.Held&&
                 !session.RecoveryPending&&(session.Sender||session.Stage==null);
             progressRow.Visible=showProgress;
@@ -941,13 +956,13 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 (owner.service.RegisterProject==null||session.ProjectError!=null);
             if(owner.service.RegisterProject!=null)import.Text=T("Salvar projeto","Save project");
             bool showReply=!session.Sender&&!session.Completed&&session.Phase==null&&!session.Automatic&&P2PInvite.DeviceValid(owner.service.Engine.Device);
-            bool showChoices=!session.Sender&&awaiting&&!hostFailed&&!session.AutoSyncOnClean&&!session.Held&&!session.RecoveryPending&&session.Error==null;
+            bool showChoices=!session.Sender&&awaiting&&!hostBlocked&&!session.AutoSyncOnClean&&session.SyncMode==0&&!session.Held&&!session.RecoveryPending&&session.Error==null;
             update.Visible=full.Visible=showChoices;
             retry.Visible=showRetry;import.Visible=showImport;reply.Visible=showReply;
             bool showRestore=!session.Sender&&session.Completed&&session.SyncBackupAvailable;
             restore.Visible=showRestore;
             foreach(Control action in actions.Controls)action.Enabled=!owner.busy;
-            update.Enabled=full.Enabled=showChoices&&!owner.busy&&session.SyncMode==0&&(view.Accepted||preview);
+            update.Enabled=full.Enabled=showChoices&&!owner.busy&&view.Connected&&!view.Unavailable&&!session.Paused&&!view.RemotePaused&&(view.Accepted||preview);
             if(update.Enabled)owner.service.NotifyChoice(session);
             dismiss.Visible=true;
             dismiss.Enabled=!owner.busy&&(session.Sender||session.Completed||showDiscard);
@@ -958,7 +973,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
             layout.RowStyles[0].Height=titleHeight;
             int actionsHeight=showChoices||showRetry||showImport||showReply||showRestore?50:0;
             layout.RowStyles[2].Height=showProgress?44:0;
-            layout.RowStyles[3].Height=message.Length==0?0:session.Error!=null||hostFailed?64:28;
+            layout.RowStyles[3].Height=message.Length==0?0:session.Error!=null||hostBlocked?64:28;
             layout.RowStyles[4].Height=actionsHeight;
             Height=Frame.Padding.Vertical+layout.RowStyles.Cast<RowStyle>().Sum(row=>(int)row.Height);
         }

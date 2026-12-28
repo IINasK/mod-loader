@@ -395,6 +395,11 @@ internal sealed partial class P2PService : IDisposable {
     }
     internal P2PSession Accept(string code,string destination=null,bool autoInstall=false,P2PReceiveOptions options=null,bool autoSyncOnClean=false){
         var invite=P2PInvite.Decode(code);if(invite.Kind!="offer")throw new IOException("Cole o convite de quem está enviando o pacote.");
+        // Reserve the invitation through registration. Two simultaneous pastes must
+        // never create duplicate entries or roll back each other's transport.
+        lock(startGate)return AcceptCore(invite,destination,autoInstall,options,autoSyncOnClean);
+    }
+    P2PSession AcceptCore(P2PInvite invite,string destination,bool autoInstall,P2PReceiveOptions options,bool autoSyncOnClean){
         if(!Engine.Running||invite.Device==Engine.Device)throw new IOException("Use o convite do outro computador.");
         var existing=SnapshotSessions().FirstOrDefault(s=>s.Id==invite.Folder);
         if(existing!=null){
@@ -408,9 +413,13 @@ internal sealed partial class P2PService : IDisposable {
             }
             if(existing.Automatic!=invite.Automatic){
                 existing.Automatic=true;AdvertiseAcceptance(existing);Engine.ConfigureFolder(existing.Id,Folder(existing),ReceiveLabel(existing),false,existing.Peer);if(existing.Paused)Engine.Pause(existing.Id,true);Save();RefreshAcceptance(existing);
-            }else if(existing.Automatic&&!existing.Completed&&!existing.Held&&!existing.Paused&&existing.PayloadHash==null){
-                AdvertiseAcceptance(existing);
-                RefreshAcceptance(existing);
+            }else if(existing.Automatic&&!existing.Completed&&!existing.Held&&!existing.Paused&&existing.PayloadHash==null&&
+                !HasSyncPreview(existing)&&ReadHostDecision(existing,Engine.Device)==null){
+                Engine.EnsurePeer(existing.Peer);
+                if(Convert.ToString(Engine.Get("config/devices/"+Engine.Device)["name"])!=ReceiveLabel(existing)){
+                    AdvertiseAcceptance(existing);
+                    RefreshAcceptance(existing);
+                }
             }
             ReceiveHostDecision(existing);
             return existing;
@@ -442,6 +451,7 @@ internal sealed partial class P2PService : IDisposable {
                 if(s.Recipients.Any(peer=>peer.Device==answer.Device))return s;
                 if(s.Recipients.Length>=(s.CompareBeforePack?1:3))throw new IOException("Este convite já atingiu o limite de destinatários. Crie outro compartilhamento.");
                 lock(startGate)AddRecipient(s,answer.Device);
+                if(s.CompareBeforePack)ConnectionDiagnosticPhase(s.Id,HostApproved);
                 return s;
             }
             if(s.Peer!=null&&s.Peer!=answer.Device)throw new IOException("Este convite já está vinculado a outro amigo. Crie outro compartilhamento.");

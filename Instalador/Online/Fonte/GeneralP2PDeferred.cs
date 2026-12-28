@@ -58,7 +58,9 @@ internal sealed partial class P2PService {
         DateTime nextCheck=DateTime.MinValue;bool remotePaused=false;
         Action checkpoint=()=>{
             while(true){
-                if(session.Discarded)throw new OperationCanceledException();
+                // A discarded receiver will never become ready again. Release this
+                // worker so the pump can finish the session and clean its ZIP.
+                if(session.Discarded||AllRecipientsFinished(session))throw new OperationCanceledException();
                 if(disposed)throw new IOException("Preparação interrompida; sessão preservada.");
                 if(DateTime.UtcNow>=nextCheck){
                     nextCheck=DateTime.UtcNow.AddSeconds(1);
@@ -127,7 +129,7 @@ internal sealed partial class P2PService {
                 OnlineDiagnostics.Record("p2p.pack.ready",null,"Pacote preparado para envio.",
                     new{Id=DiagnosticId(session.Id),Bytes=session.Size,Milliseconds=elapsed.ElapsedMilliseconds});
             }
-        }catch(Exception ex){session.Stage=null;if(!session.Discarded){session.Error=ex.Message;Save();}throw;}
+        }catch(Exception ex){session.Stage=null;if(!disposed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}throw;}
         finally{session.SyncProgress=null;}
     }
     internal InstalledSnapshotManifest InspectForTransfer(P2PSession session,
@@ -187,10 +189,10 @@ internal sealed partial class P2PService {
         try{
             Notify();
             while(!issue.Decision.Task.Wait(100)){
-                if(disposed||session.Discarded||session.Completed)throw new OperationCanceledException();
+                if(disposed||session.Discarded||session.Completed||AllRecipientsFinished(session))throw new OperationCanceledException();
             }
             lock(session){
-                if(disposed||session.Discarded||session.Completed)throw new OperationCanceledException();
+                if(disposed||session.Discarded||session.Completed||AllRecipientsFinished(session))throw new OperationCanceledException();
                 if(included==0||!issue.Decision.Task.Result){
                     foreach(var failure in pending)OnlineDiagnostics.Record("p2p.verify.failed",failure.Id,failure.Message);
                     return false;

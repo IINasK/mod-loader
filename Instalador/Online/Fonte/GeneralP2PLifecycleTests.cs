@@ -222,6 +222,7 @@ internal static class GeneralP2PLifecycleTests {
             CyberpunkSync(root,helper,checks);
             DirtyModsOnly(root,helper,checks);
             CleanInvitation(root,helper,checks);
+            InterruptedOffer(root,helper,checks);
             Safe.WriteJson(Path.Combine(root,"resultado-p2p-sync.json"),new{Passed=true,Tests=checks});
         }catch(Exception ex){
             Safe.WriteJson(Path.Combine(root,"resultado-p2p-sync.json"),new{Passed=false,Tests=checks,Error=ex.ToString()});
@@ -472,10 +473,61 @@ internal static class GeneralP2PLifecycleTests {
         string report=Safe.In(root,"resultado-convite.json");
         try{
             CleanInvitation(root,helper,checks);
+            InterruptedOffer(root,helper,checks);
             Safe.WriteJson(report,new{Passed=true,Tests=checks});
         }catch(Exception ex){
             Safe.WriteJson(report,new{Passed=false,Tests=checks,Error=ex.ToString()});
             throw;
+        }
+    }
+
+    static void InterruptedOffer(string parent,string helper,List<string> checks){
+        string root=Directory.CreateDirectory(Safe.In(parent,"resume")).FullName;
+        var source=Source(root,"h","ping.txt","ping");
+        var state=source.Item1;
+        string original=Safe.In(state.Destination,"mods/ping.txt"),target=Target(root,"r");
+        string id,hash;
+        using(var receiver=Service(root,"b",Safe.In(root,"data"),helper)){
+            using(var host=Service(root,"a",source.Item2,helper)){
+                host.SetPreparationState(state);
+                File.WriteAllText(original,"invalid");
+                var sent=host.BeginDeferred(state,state.List.Mods.Select(m=>m.Id),true,compareBeforePack:true,modsOnly:true);
+                id=sent.Id;
+                var incoming=receiver.Accept(host.Invitation(sent),target,true);
+                ConnectTo(receiver,host);
+                Wait(()=>sent.Error!=null&&receiver.TransferStatus(incoming).HostDecision==P2PService.HostPreparationFailed,
+                    "A failed preparation did not reach the other side.");
+                Check(checks,!receiver.HasSyncPreview(incoming)&&!receiver.HasSyncChoice(incoming)&&incoming.PayloadHash==null,
+                    "Preparation failure reaches the receiver without a phantom download.");
+                File.WriteAllText(original,"ping");
+                host.RetryPreparation(sent);
+                Wait(()=>receiver.HasSyncPreview(incoming),"Retry did not publish a preview on the original connection.");
+                // Leave the receiver connected but do not consume the package until after recovery.
+                lock(incoming)incoming.AutoInstall=false;
+                receiver.ChooseIncoming(incoming,true).GetAwaiter().GetResult();
+                Wait(()=>host.DeferredPrepared(sent)&&sent.Stage==null,"Retry did not finish preparing the text file.");
+                hash=sent.PayloadHash;
+                Check(checks,receiver.SnapshotSessions().Single()==incoming&&host.HasSyncChoice(sent),
+                    "The receiver can continue on the same invitation after the host retries.");
+            }
+            using(var host=Service(root,"a",source.Item2,helper,false)){
+                var sent=host.SnapshotSessions().Single();
+                var incoming=receiver.SnapshotSessions().Single();
+                // Recreate the exact on-disk state just after Save() but before the ZIP rename.
+                var zip=Safe.In(host.Folder(sent),"pack.zip");
+                File.Delete(Safe.In(host.Folder(sent),"ready.json"));
+                File.Move(zip,zip+".part");
+                host.SetPreparationState(state);
+                host.Start(_=>{},helper);
+                ConnectTo(receiver,host);
+                Wait(()=>host.DeferredPrepared(sent)||sent.Error!=null,"The interrupted ZIP was not recovered.");
+                Check(checks,sent.Error==null&&sent.Id==id&&Safe.Hash(zip)==hash&&!File.Exists(zip+".part"),
+                    "Restart verifies and promotes the partial ZIP under the original invitation. "+sent.Error);
+                receiver.RetryInstalled(incoming,target);
+                Wait(()=>sent.Completed&&incoming.Completed,"The sender did not receive the installation receipt after recovery.");
+                Check(checks,incoming.PayloadHash==hash&&File.ReadAllText(Safe.In(target,"mods/ping.txt"))=="ping"&&
+                    sent.Recipients.Single().Phase=="installed","A restarted host and receiver finish with the same text and receipt.");
+            }
         }
     }
 

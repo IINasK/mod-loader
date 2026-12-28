@@ -162,11 +162,16 @@ internal static class InstalledSnapshotP2PTests {
                         Check(checks,receiver.Sessions.Single().Automatic&&receiver.Sessions.Single().Destination==target,"Conectar com convite vincula o destino local e aceita automaticamente.");
                         phase("automatic sender authorization");receiver.Engine.ConfigurePeer(sender.Engine.Device,"tcp://127.0.0.1:"+sender.Engine.ListenPort);await UIWait(()=>sender.Sessions.Single().Recipients.Length!=0,"O anfitrião não detectou a aceitação automaticamente.");
                         Check(checks,sending.Content.Controls.Find("p2p-input",true).Single().Text.Length==0&&receiving.Content.Controls.Find("p2p-output",true).Single().Text.Length==0,"Neither participant needs to copy or paste a reply code; receiver hides the unused reply field.");
-                        phase("receiver choice");
-                        await UIWait(()=>receiving.Content.Controls.Find("p2p-full",true).OfType<Button>().Any(button=>button.Enabled&&button.Visible),
-                            "O receptor não pôde escolher o pacote completo.");
-                        ((Button)receiving.Content.Controls.Find("p2p-full",true).Single()).PerformClick();
-                        phase("waiting install");
+                        phase("automatic clean receive");
+                        var incoming=receiver.SnapshotSessions().Single();
+                        await UIWait(()=>{
+                            if(incoming.Error!=null)throw new IOException(incoming.Error);
+                            if(receiving.Content.Controls.Find("p2p-full",true).OfType<Button>().Any(button=>button.Enabled&&button.Visible))
+                                throw new IOException("O jogo limpo pediu outra escolha depois do aceite.");
+                            return incoming.Completed;
+                        },"O convite não instalou automaticamente no destino vazio.");
+                        Check(checks,incoming.ModsOnly&&incoming.ReceiptId!=null&&incoming.ModsOutsidePack==1,
+                            "The clean receiver verifies the installed file automatically and reports the absent optional item.");
                         await UIWait(()=>receiving.Content.Controls.Find("p2p-import-list",true).Length==1,"O cartão de recebimento não apareceu.");
                         var import=(Button)receiving.Content.Controls.Find("p2p-import-list",true).Single();
                         await UIWait(()=>import.Visible&&!Directory.Exists(receiver.Folder(receiver.Sessions.Single())),"A instalação não liberou a lista recebida.");

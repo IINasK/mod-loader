@@ -9,7 +9,8 @@ using System.Text;
 using System.Threading.Tasks;
 
 internal sealed class P2PRecipient {
-    public string Device, Phase;
+    public string Device;
+    public volatile string Phase;
     public bool ReceiptClosed, SupportsGeneratedConfigs, SupportsConfigPreview, SupportsModsOnly;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile string SyncChoicePhase;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile P2PSyncProgress ComparisonProgress;
@@ -75,7 +76,9 @@ internal sealed partial class P2PService {
         if(session.Sender&&session.Discarded)return;
         if(session.Lifecycle&&session.Sender) {
             foreach(var recipient in session.Recipients.Where(peer=>!peer.ReceiptClosed)) {
-                Engine.ConfigurePeer(recipient.Device);
+                // A previous receiving session may already have restored the
+                // routes for this friend. Keep them when resuming a send.
+                Engine.EnsurePeer(recipient.Device);
                 ConfigureReceipt(session,recipient.Device,true);
                 if(session.CompareBeforePack&&!session.Completed)
                     TryHostDecisionIo(()=>ConfigureHostDecision(session,recipient.Device,true));
@@ -114,6 +117,13 @@ internal sealed partial class P2PService {
     }
 
     static bool Terminal(string phase) { return phase=="installed"||phase=="discarded"; }
+
+    static bool AllRecipientsFinished(P2PSession session) {
+        var peers=session.Recipients;
+        if(!session.Lifecycle||!session.Sender||peers.Length==0)return false;
+        foreach(var peer in peers)if(!Terminal(peer.Phase))return false;
+        return true;
+    }
 
     string NoticeTag(P2PSession session,string recipient,string phase,string hash) {
         return ReadyTag(session.Hash,session.Id+"\ninstall-status\n"+recipient+"\n"+phase,hash,0);
@@ -252,7 +262,7 @@ internal sealed partial class P2PService {
                 if(notice.Phase=="installed")Notify(true);
             }
         }
-        if(session.Recipients.Length!=0&&session.Recipients.All(peer=>Terminal(peer.Phase))){
+        if(AllRecipientsFinished(session)){
             // The receipt is durable before the shared ZIP is removed.
             if(session.Stage!=null)return;
             session.Completed=true;Save();
@@ -301,13 +311,15 @@ internal sealed partial class P2PService {
         }
         InstalledSnapshotManifest plan=null;
         bool full=false;
-        if(session.CompareBeforePack&&session.PayloadHash==null&&!TryPrepareSync(session,state,out plan,out full))return;
+        // A restart can leave a verified ZIP (or .part) but no ready descriptor.
+        // Mods-only transfers must recover the approved plan even in that window.
+        if(session.CompareBeforePack&&(session.PayloadHash==null||session.ModsOnly)&&!TryPrepareSync(session,state,out plan,out full))return;
         session.PreparationBytes=0;session.PreparationTotal=0;
         session.Stage="Preparando pacote…";
         if(session.CompareBeforePack)PublishHostDecision(session,session.Recipients[0].Device,HostPreparing);
         Task.Run(()=>{
             try{PrepareDeferred(session,state,installedCatalog,installedData,true,null,plan,full);}
-            catch(Exception ex){session.Stage=null;if(!disposed&&!session.Discarded){session.Error=ex.Message;Save();}}
+            catch(Exception ex){session.Stage=null;if(!disposed&&!session.Discarded&&!AllRecipientsFinished(session)){session.Error=ex.Message;Save();}}
         });
     }
 
@@ -319,7 +331,7 @@ internal sealed partial class P2PService {
     P2PTransferStatus OutgoingStatus(P2PSession session,bool connected) {
         var result=new P2PTransferStatus{Connected=connected};
         var lines=new List<P2PRecipientProgress>();
-        int index=0,total=0,measured=0;
+        int index=0,total=0,measured=0,active=0,remotePaused=0;
         bool awaitingChoice=session.CompareBeforePack&&session.PayloadHash==null&&!HasSyncChoice(session);
         foreach(var recipient in session.Recipients){
             index++;
@@ -335,11 +347,13 @@ internal sealed partial class P2PService {
                 continue;
             }
             int percent=0;
+            active++;
             bool paused=session.Paused;
             if(Engine.Running){
                 var status=Engine.Get("db/completion?folder="+session.Id+"&device="+recipient.Device);
                 if(status!=null&&status.ContainsKey("remoteState")){
                     string remote=Convert.ToString(status["remoteState"]);
+                    if(remote=="paused")remotePaused++;
                     paused|=remote=="paused";
                     result.Accepted|=remote=="valid"||remote=="paused";
                     if(session.Size>0&&status.ContainsKey("globalBytes")&&Convert.ToInt64(status["globalBytes"])>=session.Size)
@@ -368,6 +382,7 @@ internal sealed partial class P2PService {
             }else lines.Add(new P2PRecipientProgress{Caption=label+" · "+detail,Percent=percent,Finished=percent==100});
         }
         result.Recipients=lines.ToArray();
+        result.RemotePaused=active>0&&remotePaused==active;
         result.Percent=measured==0?0:total/measured;
         return result;
     }

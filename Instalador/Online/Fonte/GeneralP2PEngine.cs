@@ -309,7 +309,10 @@ internal sealed class SyncthingEngine : IDisposable {
         }
     }
     internal void EnsurePeer(string id){
-        if(ReadPeer(id)==null)ConfigurePeer(id);
+        var device=ReadPeer(id);
+        if(device==null)ConfigurePeer(id);
+        else if(device.ContainsKey("paused")&&Convert.ToBoolean(device["paused"]))
+            Request("PATCH","config/devices/"+id,new{paused=false});
     }
     internal void ConfigurePeerWithRelay(string id,string relay){
         var device=ReadPeer(id);
@@ -325,6 +328,9 @@ internal sealed class SyncthingEngine : IDisposable {
     void ConfigurePeerAddresses(string id,string[] addresses,Dictionary<string,object> device=null){
         if(!P2PInvite.DeviceValid(id)||id==Device)throw new IOException("Escolha o convite do outro computador.");
         device=device??Get("config/defaults/device");device["deviceID"]=id;device["name"]="Mod Loader peer";device["introducer"]=false;device["autoAcceptFolders"]=false;
+        // A helper restart may interrupt RefreshAcceptance's temporary device
+        // pause. User pauses are separate and restored on each shared folder.
+        device["paused"]=false;
         device["addresses"]=addresses;Request("PUT","config/devices/"+id,device);
     }
     internal void ConfigureFolder(string id,string path,string name,bool sender,string peer=null){

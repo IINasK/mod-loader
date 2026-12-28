@@ -26,7 +26,10 @@ internal sealed partial class P2PService {
         lock(startGate)Engine.Request("PATCH","config/devices/"+Engine.Device,new{name=ReceiveLabel(s)});
     }
     void RefreshAcceptance(P2PSession s){
-        if(SnapshotSessions().Any(other=>other!=s&&other.Peer==s.Peer&&!other.Completed&&!other.Discarded&&!other.Held&&!other.Paused))return;
+        // Pausing a device affects both directions, including lifecycle sends
+        // whose peer is recorded only in Recipients.
+        if(SnapshotSessions().Any(other=>other!=s&&!other.Completed&&!other.Discarded&&!other.Held&&!other.Paused&&
+            (other.Peer==s.Peer||other.Recipients.Any(peer=>peer.Device==s.Peer&&!Terminal(peer.Phase)))))return;
         lock(startGate){
             var device=Engine.Get("config/devices/"+s.Peer);if(device.ContainsKey("paused")&&Convert.ToBoolean(device["paused"]))return;
             // Re-advertise the upgraded proof; the peer's pending-folder cache may still hold the previous label.
@@ -189,9 +192,12 @@ internal sealed partial class P2PService {
         foreach(var session in connectionDecisions.Keys.Where(session=>!waiting.Contains(session)).ToArray())
             connectionDecisions.Remove(session);
         if(waiting.Length==0){unmatchedInvitationId=null;return;}
-        foreach(var session in waiting){
+        foreach(var session in waiting)lock(session){
             Dictionary<string,Task<bool>> decisions;
             if(!connectionDecisions.TryGetValue(session,out decisions))continue;
+            // A manually authorized reply may have arrived while the dialog
+            // was open. Never publish an older decision over that approval.
+            if(session.Completed||session.Discarded||session.Recipients.Length!=0)continue;
             foreach(var item in decisions){
                 if(!item.Value.IsCompleted)PublishHostDecision(session,item.Key,HostWaiting);
                 else if(item.Value.Status!=TaskStatus.RanToCompletion||!item.Value.Result)
@@ -203,8 +209,7 @@ internal sealed partial class P2PService {
                     ConnectionDiagnosticPhase(session.Id,"host_declined");
                 continue;
             }
-            lock(session)lock(startGate){
-                if(session.Completed||session.Discarded||session.Recipients.Length!=0)continue;
+            lock(startGate){
                 AddRecipient(session,accepted.Key);
                 connectionDecisions.Remove(session);
             }

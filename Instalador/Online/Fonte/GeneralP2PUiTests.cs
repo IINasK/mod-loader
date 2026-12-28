@@ -221,6 +221,17 @@ internal static class GeneralP2PUiTests {
                             "Action row is evenly spaced and buttons share the same baseline: "+theme+locale);
                         if(!viewport.Bar.Visible)check(dialog.Content.ClientSize.Height-Position(cards[1],dialog.Content).Bottom==field.Left,
                             "Bottom inset matches the side inset with fully visible cards: "+theme+locale);
+                        var sendStatus=Find<Label>(cards[0],"p2p-transfer-status");
+                        outgoing.Completed=true;
+                        outgoing.Recipients[0].Phase="discarded";update();
+                        check(!outgoingBar.Visible&&sendStatus.Text.Contains(locale=="pt"?"descartou":"discarded"),
+                            "A discarded download is not a successful delivery: "+theme+locale);
+                        outgoing.Recipients=new[]{outgoing.Recipients[0],new P2PRecipient{Phase="installed"}};update();
+                        check(!outgoingBar.Visible&&sendStatus.Text.Contains(locale=="pt"?"confirmadas: 1":"installations: 1")&&
+                            sendStatus.Text.EndsWith(": 1"),"Mixed receipts distinguish installations from discards: "+theme+locale);
+                        outgoing.Recipients=new[]{outgoing.Recipients[0]};
+                        outgoing.Recipients[0].Phase=null;
+                        outgoing.Completed=false;update();
                         if(theme=="black"&&locale=="en"){
                             foreach(int i in Enumerable.Range(1,10))service.Sessions.Add(new P2PSession{Id="ml-"+i.ToString("x32"),Name="Transfer "+i,Mode="installed-zip"});
                             update();
@@ -267,8 +278,8 @@ internal static class GeneralP2PUiTests {
                                 friendCheck.Visible&&friendCheck.Value==40&&friendCheck.Caption.StartsWith("Receiver")&&
                                 !Find<Button>(activeCard,"p2p-pause").Visible,
                                 "The host sees the active receiver check on one bar with no transfer controls before the pack exists.");
-                            check(Find<Label>(activeCard,"p2p-transfer-status").Text.Contains(locale=="pt"?"já escolheu":"friend chose"),
-                                "The sender card acknowledges a quick choice while the receiver compares files.");
+                            check(Find<Label>(activeCard,"p2p-transfer-status").Text.Contains(locale=="pt"?"Conferindo arquivos":"Checking files"),
+                                "A receiver comparison does not imply they have confirmed a choice.");
                             activeSend.Error="Pacote incompleto";update();
                             check(!friendCheck.Visible&&Find<Label>(activeCard,"p2p-transfer-status").Text==activeSend.Error,
                                 "A failed sender preparation hides the stale remote comparison.");
@@ -339,16 +350,36 @@ internal static class GeneralP2PUiTests {
                         check(connection.AccessibleName.StartsWith(locale=="pt"?"Desconectado":"Disconnected")&&
                             tips.GetToolTip(connection).Contains(locale=="pt"?"Última desconexão":"Last disconnected"),
                             "Disconnected peer and disconnection time are identified: "+theme+locale);
+                        check(receiveStatus.Text.Contains(locale=="pt"?"reconectar":"Reconnecting")&&!active.Visible&&
+                            !Find<Button>(cards[1],"p2p-full").Enabled&&!Find<Button>(cards[1],"p2p-update").Enabled,
+                            "An earlier approval does not show a working download choice or live scan after a disconnect: "+theme+locale);
                         views[incoming].Connected=true;
                         update();
                         var updateMods=Find<Button>(cards[1],"p2p-update");
                         var fullPack=Find<Button>(cards[1],"p2p-full");
                         check(updateMods.Visible&&updateMods.Enabled&&fullPack.Visible&&fullPack.Enabled,
                             "After connecting, both choices are immediately visible before the host preview arrives: "+theme+locale);
+                        incoming.AutoSyncOnClean=true;update();
+                        check(!updateMods.Visible&&!fullPack.Visible&&receiveStatus.Text.Contains(locale=="pt"?"verificação do anfitrião":"host to finish checking"),
+                            "Automatic pairing waits for the host without asking for a hidden choice: "+theme+locale);
+                        incoming.AutoSyncOnClean=false;
+                        views[incoming].HostDecision=P2PService.HostSourceUnavailable;update();
+                        check(!active.Visible&&!updateMods.Enabled&&!fullPack.Enabled&&receiveStatus.Text.Contains(locale=="pt"?"projeto de origem":"source project"),
+                            "The host must reopen the project before a download can be chosen: "+theme+locale);
+                        views[incoming].HostDecision=P2PService.HostPreparationPaused;update();
+                        check(!active.Visible&&!fullPack.Enabled&&receiveStatus.Text.Contains(locale=="pt"?"pausado":"paused"),
+                            "Paused host preparation takes precedence over a connected transport: "+theme+locale);
                         views[incoming].HostDecision=P2PService.HostPreparationFailed;update();
                         check(!active.Visible&&!fullPack.Enabled&&receiveStatus.Text.Contains(locale=="pt"?"Falha":"failed"),
                             "A failure on the host stops the receiver progress and disables the download choice.");
+                        views[incoming].Connected=false;update();
+                        check(!active.Visible&&!fullPack.Enabled&&receiveStatus.Text.Contains(locale=="pt"?"Falha":"failed"),
+                            "Losing contact after a host failure does not claim a choice was saved: "+theme+locale);
+                        views[incoming].Connected=true;
                         views[incoming].HostDecision=P2PService.HostApproved;
+                        update();
+                        check(updateMods.Enabled&&fullPack.Enabled&&active.Visible&&active.Indeterminate,
+                            "A successful host retry unblocks the connected recipient: "+theme+locale);
                         incoming.SyncMode=2;
                         views[incoming].HostScan=new P2PSyncProgress{Done=3,Total=10};
                         update();
