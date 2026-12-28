@@ -27,15 +27,18 @@ internal sealed partial class P2PService {
         public string Hash,Tag;
         public long Size;
     }
-    internal P2PSession BeginDeferred(GeneralModState state,System.Collections.Generic.IEnumerable<string> ids,bool lifecycle=false,string exportPreset=null,bool exportAllPresets=false,bool compareBeforePack=false){
+    internal P2PSession BeginDeferred(GeneralModState state,System.Collections.Generic.IEnumerable<string> ids,bool lifecycle=false,string exportPreset=null,bool exportAllPresets=false,bool compareBeforePack=false,bool modsOnly=false){
+        if(modsOnly&&!compareBeforePack)throw new ArgumentException("O envio simples exige comparação inicial.");
         if(compareBeforePack&&!lifecycle)throw new ArgumentException("A comparação requer o protocolo atual.");
         lock(startGate){
         if(!Engine.Running||Sessions.Count>=100)throw new IOException("Inicie a conexão ou remova compartilhamentos antigos.");
         string[] chosen=ids.Distinct(StringComparer.Ordinal).ToArray();
         if(chosen.Length==0||chosen.Any(id=>!state.List.Mods.Any(m=>m.Id==id)))throw new IOException("Escolha um preset com mods para compartilhar.");
         byte[] key=new byte[32];using(var random=RandomNumberGenerator.Create())random.GetBytes(key);
-        var preset=exportAllPresets?null:state.List.Presets.FirstOrDefault(p=>p.Id==(exportPreset??state.SelectedPreset));
-        var session=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Sender=true,Mode="installed-zip",Deferred=true,Automatic=true,Lifecycle=lifecycle,CompareBeforePack=compareBeforePack,Destination=state.Destination,Hash=Safe.Hex(key),Name=preset==null?"Pacote instalado":preset.Name,SelectedMods=chosen,ExportPreset=exportAllPresets?state.SelectedPreset:exportPreset,ExportAllPresets=exportAllPresets};
+        var preset=state.List.Presets.FirstOrDefault(p=>p.Id==(exportPreset??state.SelectedPreset));
+        string name=modsOnly&&exportAllPresets&&!String.IsNullOrWhiteSpace(state.ProjectName)?state.ProjectName:
+            exportAllPresets&&!modsOnly||preset==null?"Pacote instalado":preset.Name;
+        var session=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Sender=true,ModsOnly=modsOnly,Mode="installed-zip",Deferred=true,Automatic=true,Lifecycle=lifecycle,CompareBeforePack=compareBeforePack,Destination=state.Destination,Hash=Safe.Hex(key),Name=name,SelectedMods=chosen,ExportPreset=exportPreset??(exportAllPresets?state.SelectedPreset:null),ExportAllPresets=exportAllPresets};
         if(compareBeforePack){
             session.OfferSource=Safe.Json.Deserialize<GeneralModState>(Safe.Json.Serialize(state));
             session.OfferSource.TemplateId=state.TemplateId;session.OfferSource.ProjectName=state.ProjectName;
@@ -50,6 +53,7 @@ internal sealed partial class P2PService {
     }
     internal void PrepareDeferred(P2PSession session,GeneralModState state,FixedCatalog catalog,string appData,bool includeConfigs,Action<string> report,InstalledSnapshotManifest plan=null,bool full=false){
         if(!SnapshotSessions().Contains(session)||!session.Sender||!session.Deferred||session.Completed||session.Discarded)throw new IOException("Envio antecipado inválido.");
+        if(session.ModsOnly&&(plan==null||!plan.ModsOnly))throw new IOException("O envio dos mods requer a lista conferida pelo receptor.");
         string zip=Safe.In(Folder(session),"pack.zip"),part=zip+".part";Safe.NoLinks(zip);Safe.NoLinks(part);
         DateTime nextCheck=DateTime.MinValue;bool remotePaused=false;
         Action checkpoint=()=>{
@@ -82,7 +86,7 @@ internal sealed partial class P2PService {
                     Action<int,int,string> scan=(done,total,item)=>session.SyncProgress=item==null?null:new P2PSyncProgress{Done=done,Total=total,Item=item};
                     var manifest=InspectForTransfer(session,review=>InstalledSnapshot.Inspect(
                         ExportState(state,session.ExportPreset,session.SelectedMods,session.ExportAllPresets),
-                        session.SelectedMods,catalog,appData,includeConfigs,true,checkpoint,review,scan,includeUpdatePreferences:true));
+                        session.SelectedMods,catalog,appData,includeConfigs,true,checkpoint,review,scan,includeUpdatePreferences:true,requireInstalledDependencies:session.ModsOnly));
                     IncludePortableOutputs(session,state.Destination,manifest,checkpoint);
                     if(manifest.Schema==3)InstalledSnapshot.Validate(manifest,catalog);
                     InstalledSnapshot.Write(part,state.Destination,manifest,report,checkpoint,progress,catalog);
@@ -93,11 +97,11 @@ internal sealed partial class P2PService {
                         if(InstalledSnapshot.GeneratedConfigHash(config.Path,InstalledSnapshot.ReadGeneratedConfig(state.Destination,config.Path))!=config.Sha256)
                             throw new IOException(GeneralStyle.T("A configuração do anfitrião mudou após a conferência: ","The host setting changed after comparison: ")+config.Path);
                     }
-                    if(full&&includeConfigs)InstalledSnapshot.AddFullPackConfigurations(plan,state,catalog,appData,checkpoint);
+                    if(full&&includeConfigs&&!plan.ModsOnly)InstalledSnapshot.AddFullPackConfigurations(plan,state,catalog,appData,checkpoint);
                     if(plan.HostConfigProtocol==0)IncludePortableOutputs(session,state.Destination,plan,checkpoint);
                     else if(previewConfigs.Length==0)InstalledSnapshot.AddOutputScopes(plan);
                     if(plan.Schema==3)InstalledSnapshot.Validate(plan,catalog);
-                    if(plan.TemplateId==GeneralProjectStore.CyberpunkTemplate)VerifyHostOutsideFiles(session,state,plan,checkpoint);
+                    if(plan.RequiresMirror)VerifyHostOutsideFiles(session,state,plan,checkpoint);
                     InstalledSnapshot.Write(part,state.Destination,plan,report,checkpoint,progress,catalog);
                 }
                 checkpoint();
@@ -133,7 +137,9 @@ internal sealed partial class P2PService {
             failures.Add(new P2PVerificationFailure(id,name,message));
             return true;
         });
-        if(manifest.TemplateId==GeneralProjectStore.CyberpunkTemplate){
+        if(session.ModsOnly&&failures.Count>0)
+            throw new InstalledSnapshotReviewException(failures.Select(item=>item.Name+": "+item.Message).ToArray());
+        if(!session.ModsOnly&&manifest.RequiresMirror){
             var profile=manifest.Project.Presets.FirstOrDefault(preset=>preset.Id==session.ExportPreset)
                 ??manifest.Project.Presets.FirstOrDefault();
             var selected=new HashSet<string>(session.SelectedMods,StringComparer.Ordinal);

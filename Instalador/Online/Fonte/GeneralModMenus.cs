@@ -179,7 +179,7 @@ internal sealed partial class GeneralModWindow {
         string destination=state.Destination;
         try{
             using(var dialog=new GeneralOptionsDialog(state.Theme,state.Language,state.DownloadFolder,cache.PreviewRetainedDownloads,
-                state.Destination??"",root=>Cyberpunk(root).PreviewOldSaveBackups())){
+                state.Destination??"",root=>Cyberpunk(root).PreviewOldSaveBackups(),RestoreProjectP2PBackup)){
                 dialog.AnchorTo(optionsButton);
                 var answer=await dialog.ShowModelessAsync(this);
                 if(IsDisposed||exitApproved||working||scanning||!InventoryPaths.Equals(destination,state.Destination))return;
@@ -190,6 +190,18 @@ internal sealed partial class GeneralModWindow {
                 BuildInterface();if(moved)await Scan();else RefreshStorageSize();
             }
         }catch(Exception ex){if(!IsDisposed)ShowError(ex);}
+    }
+    async Task RestoreProjectP2PBackup(GeneralOptionsDialog owner){
+        try{
+            if(working||scanning||!Directory.Exists(state.Destination))return;
+            var installers=new List<InstalledSnapshotInstaller>{new InstalledSnapshotInstaller(state.Destination,data,catalog,testMode)};
+            if(sharingHome!=null)installers.AddRange(sharingHome.P2PInboxBackups(state.Destination));
+            var id=await GeneralP2PBackupDialog.Choose(owner,installers);
+            if(id==null)return;
+            if(sharingHome!=null)sharingHome.MarkP2PBackupRestored(id);
+            else if(p2p!=null)p2p.MarkSyncBackupRestored(id);
+            if(!IsDisposed&&!working&&!scanning)await Scan();
+        }catch(Exception ex){if(!owner.IsDisposed)ShowError(ex);}
     }
 }
 

@@ -35,7 +35,9 @@ internal sealed class GeneralP2PDiagnosticDialog : GeneralDialog {
         var picker=new GeneralPicker{Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDownList,Margin=Padding.Empty,
             AccessibleName=T("Transferência","Transfer"),Name="p2p-diagnostic-session"};
         foreach(var session in sessions)picker.Items.Add(session+" · "+P2PService.DiagnosticId(session.Id));
-        if(sessions.Length!=0)picker.SelectedIndex=selected==null?0:Math.Max(0,Array.IndexOf(sessions,selected));
+        if(sessions.Length!=0)picker.SelectedIndex=selected==null
+            ?Math.Max(0,Array.FindIndex(sessions,session=>service.CanSendDiagnostic(session)))
+            :Math.Max(0,Array.IndexOf(sessions,selected));
         picker.Enabled=sessions.Length!=0;
         Func<P2PSession> current=()=>picker.SelectedIndex<0?null:sessions[picker.SelectedIndex];
 
@@ -80,8 +82,10 @@ internal sealed class GeneralP2PDiagnosticDialog : GeneralDialog {
                 "\n"+T("Última etapa: ","Last stage: ")+Stage(incoming.Last().Phase):
                 sendFailed?T("Não foi possível iniciar o envio. Confira a conexão P2P.","Could not start sending. Check the P2P connection."):
                 local.Length>0?T("Relatórios disponíveis para enviar pelo P2P: ","Reports ready to share over P2P: ")+local.Length:
+                !service.CanSendDiagnostic(session)?T("Para enviar ao anfitrião, selecione uma transferência que você recebeu.",
+                    "Select a transfer you received to send a report to the host."):
                 last!=null?T("ID do diagnóstico: ","Diagnostics ID: ")+last.Id:
-                T("Nenhum diagnóstico registrado.","No diagnostics recorded.");
+                T("Você pode enviar um diagnóstico desta conexão.","You can send a report for this connection.");
         };
         send.Click+=async(s,e)=>{
             var session=current();

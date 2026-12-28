@@ -684,12 +684,35 @@ internal sealed partial class GeneralProjectHome : Form {
         try{
             var preferences=store.Read();
             using(var dialog=new GeneralOptionsDialog(preferences.Theme,preferences.Language,preferences.DownloadFolder,
-                cache.PreviewRetainedDownloads)){
+                cache.PreviewRetainedDownloads,restoreP2P:RestoreP2PBackupFromOptions)){
                 dialog.AnchorTo(anchor);
                 if(await dialog.ShowModelessAsync(this)!=DialogResult.OK||IsDisposed||exitApproved)return;
                 store.SavePreferences(dialog.ThemeValue,dialog.LanguageValue,dialog.DownloadFolder);Build();
             }
         }catch(Exception ex){if(!IsDisposed)ReportHomeError(ex);}
+    }
+    internal IEnumerable<InstalledSnapshotInstaller> P2PInboxBackups(string destination=null){
+        if(!Directory.Exists(Path.Combine(ReceiveData,"P2P")))return Enumerable.Empty<InstalledSnapshotInstaller>();
+        var service=SharingService(ReceiveData);
+        return service.SnapshotSessions().Where(session=>!session.Sender&&session.Completed&&!String.IsNullOrEmpty(session.Destination))
+            .Select(session=>session.Destination).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(root=>Directory.Exists(root)&&(destination==null||String.Equals(root,destination,StringComparison.OrdinalIgnoreCase)))
+            .Select(root=>new InstalledSnapshotInstaller(root,ReceiveData,catalog,fixture)).ToArray();
+    }
+    internal void MarkP2PBackupRestored(string id){
+        foreach(var service in sharing.Values)service.MarkSyncBackupRestored(id);
+    }
+    async Task RestoreP2PBackupFromOptions(GeneralOptionsDialog owner){
+        try{
+            var installers=new List<InstalledSnapshotInstaller>(P2PInboxBackups());
+            foreach(var project in store.Read().Projects){
+                var state=store.Load(project,true);
+                if(Directory.Exists(state.Destination))
+                    installers.Add(new InstalledSnapshotInstaller(state.Destination,store.DataPath(project),catalog,fixture));
+            }
+            var id=await GeneralP2PBackupDialog.Choose(owner,installers);
+            if(id!=null)MarkP2PBackupRestored(id);
+        }catch(Exception ex){if(!owner.IsDisposed)ReportHomeError(ex);}
     }
     void ReportHomeError(Exception ex){
         OnlineDiagnostics.Failure("home.action.failed",ex,"Concluir a ação na tela inicial.");

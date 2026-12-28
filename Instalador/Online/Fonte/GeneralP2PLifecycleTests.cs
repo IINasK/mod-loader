@@ -220,6 +220,8 @@ internal static class GeneralP2PLifecycleTests {
             OnlineExtraCleanupTests.RunSyncOwnership(parent);
             Sync(root,helper,checks);
             CyberpunkSync(root,helper,checks);
+            DirtyModsOnly(root,helper,checks);
+            CleanInvitation(root,helper,checks);
             Safe.WriteJson(Path.Combine(root,"resultado-p2p-sync.json"),new{Passed=true,Tests=checks});
         }catch(Exception ex){
             Safe.WriteJson(Path.Combine(root,"resultado-p2p-sync.json"),new{Passed=false,Tests=checks,Error=ex.ToString()});
@@ -463,6 +465,333 @@ internal static class GeneralP2PLifecycleTests {
         }
     }
 
+    internal static void RunClean(string parent,string helper){
+        string root=OnlineTests.NestedRoot(parent,"clean-invite-");
+        Directory.CreateDirectory(root);
+        var checks=new List<string>();
+        string report=Safe.In(root,"resultado-convite.json");
+        try{
+            CleanInvitation(root,helper,checks);
+            Safe.WriteJson(report,new{Passed=true,Tests=checks});
+        }catch(Exception ex){
+            Safe.WriteJson(report,new{Passed=false,Tests=checks,Error=ex.ToString()});
+            throw;
+        }
+    }
+
+    static void CleanInvitation(string parent,string helper,List<string> checks){
+        string root=Safe.In(parent,"clean");
+        Directory.CreateDirectory(root);
+        FixedAsset asset;
+        var catalog=OnlineTests.MakeCatalog(root,out asset);
+        var source=OnlineTests.Fixture(root,"h");
+        var target=OnlineTests.Fixture(root,"r");
+        var data=Safe.In(root,"rd");
+        var missing=new HashSet<string>();
+        for(int i=0;i<177;i++){
+            string id="fixture-"+i;
+            string path="archive/pc/mod/"+id+".archive";
+            var bytes=Encoding.UTF8.GetBytes("test "+path);
+            var file=new FixedFile{Asset=asset.Id,Entry=path,Path=path,Size=bytes.Length,Sha256=InstalledSnapshot.Hash(bytes)};
+            catalog.Packages.Add(new FixedMod{Id=id,Name=id,Profile="Complementos",Version="1",GameVersion="2.5",
+                Assets=new List<FixedAsset>{asset},Files=new List<FixedFile>{file},Dependencies=new[]{"NightCoop"}});
+            if(i>=174)missing.Add(id);
+        }
+        var state=new GeneralModState{Destination=source,TemplateId=GeneralProjectStore.CyberpunkTemplate,
+            List=GeneralModLibrary.Seed(catalog,new ModImportItem[0]),SelectedPreset="all",ProjectName="Coop"};
+        var preset=GeneralPresetProfiles.Selected(state);
+        var originalIds=preset.ModIds.ToArray();
+        var installed=catalog.Packages.Where(mod=>!missing.Contains(mod.Id)).ToArray();
+        foreach(var file in installed.SelectMany(mod=>mod.Files))
+            WriteSyncFile(source,file.Path,"test "+file.Path);
+        var saved=new GeneralProjectStore(Safe.In(root,"library"));
+        using(var host=Service(root,"sh",Safe.In(root,"hd"),helper,catalog:catalog))
+        using(var receiver=Service(root,"sr",data,helper,catalog:catalog)){
+            host.SetPreparationState(state);
+            receiver.RegisterProject=session=>{saved.CreateReceived(session,data,catalog);return true;};
+            receiver.ChooseVersion=diff=>{throw new IOException("Unexpected version prompt");};
+            receiver.ChooseUpdates=count=>{throw new IOException("Unexpected backup prompt");};
+            var sent=host.BeginDeferred(state,originalIds,true,preset.Id,true,true,true);
+            var incoming=receiver.Accept(host.Invitation(sent),target,true,autoSyncOnClean:true);
+            ConnectTo(receiver,host);
+            Wait(()=>{
+                var error=sent.Error??incoming.Error??incoming.ProjectError;
+                if(error!=null)throw new IOException(error);
+                return incoming.ListImported&&sent.Completed;
+            },"Clean invitation did not finish automatically.");
+            var manifest=receiver.InstalledManifest(incoming);
+            var actual=new HashSet<string>(manifest.List.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+            Check(checks,originalIds.Length==179&&actual.Count==176&&actual.SetEquals(installed.Select(mod=>mod.Id))&&
+                incoming.ModsOutsidePack==3,"A clean receiver automatically installs all 176 installed mods from a 179-item preset.");
+            Check(checks,manifest.Files.All(file=>!file.ReuseLocal)&&installed.SelectMany(mod=>mod.Files)
+                .All(file=>Safe.Hash(Safe.In(target,file.Path))==file.Sha256)&&
+                catalog.Packages.Where(mod=>missing.Contains(mod.Id)).SelectMany(mod=>mod.Files)
+                .All(file=>!File.Exists(Safe.In(target,file.Path))),"All delivered files match the host and absent mods stay absent.");
+            var imported=saved.Load(saved.Read().Projects.Single(),true);
+            Check(checks,imported.SelectedPreset==preset.Id&&preset.ModIds.SequenceEqual(originalIds)&&
+                imported.List.Presets.Single(item=>item.Id==preset.Id).ModIds.SequenceEqual(originalIds)&&
+                imported.List.Presets.Count==state.List.Presets.Count,"The original preset and its catalog survive without a new preset.");
+            var second=host.BeginDeferred(state,originalIds,true,preset.Id,true,true,true);
+            var repeat=receiver.Accept(host.Invitation(second),target,true,autoSyncOnClean:true);
+            Wait(()=>{
+                if(second.Error!=null||repeat.Error!=null)throw new IOException(second.Error??repeat.Error);
+                return receiver.HasSyncPreview(repeat)&&!repeat.AutoSyncOnClean&&repeat.SyncMode==0;
+            },"The second invitation did not finish its comparison.");
+            Check(checks,!receiver.HasSyncChoice(repeat)&&!repeat.Completed&&second.PayloadHash==null,
+                "An existing installation waits for review before any replacement.");
+        }
+    }
+
+    static void DirtyModsOnly(string parent,string helper,List<string> checks){
+        string root=Safe.In(parent,"dirty");
+        Directory.CreateDirectory(root);
+        string hostGame=OnlineTests.Fixture(root,"h"),receiverGame=OnlineTests.Fixture(root,"r");
+        string hostData=Safe.In(root,"hd"),receiverData=Safe.In(root,"rd");
+        const string cet="bin/x64/plugins/cyber_engine_tweaks/mods/Shared/";
+        const string script=cet+"init.lua",registeredOld=cet+"removed-in-v2.lua";
+        const string unknown=cet+"loose.lua",settings=cet+"settings.lua",receiverOnly="archive/pc/mod/receiver-only.archive";
+        const string same="archive/pc/mod/shared-loose.archive",different="archive/pc/mod/other-build.archive";
+        const string save=cet+"saves/checkpoint.sav",profile=cet+"profiles/custom.lua";
+        const string required="r6/scripts/Shared/support.reds";
+        const string overlap="r6/scripts/Shared/other.reds";
+
+        Func<string,string,string,Dictionary<string,string>,GeneralModState> installRelease=(game,data,version,files)=>{
+            string url="https://github.com/example/coop-fixture/releases/download/v"+version+"/CoopFixture-"+version+".zip";
+            var mod=new GeneralModEntry{Id="shared",Name="Shared",DefaultVariant="main",
+                Variants=new List<GeneralModVariant>{new GeneralModVariant{Id="main",Name="Main",Sources=new List<string>{url}}}};
+            string archive=Safe.In(root,Guid.NewGuid().ToString("N")+".zip");
+            using(var zip=ZipFile.Open(archive,ZipArchiveMode.Create)){
+                foreach(var file in files)
+                    using(var writer=new StreamWriter(zip.CreateEntry(file.Key).Open()))writer.Write(file.Value);
+            }
+            new GeneralModInstaller(game,Safe.In(data,"Instalacoes")).Install(archive,P2PPack.Slot(mod,mod.Variants.Single(),0),_=>{});
+            var state=new GeneralModState{Destination=game};
+            state.List.Mods.Add(mod);
+            var library=new GeneralModLibrary(Safe.In(data,"lista.json"));
+            library.Save(state);
+            return state;
+        };
+        var hostState=installRelease(hostGame,hostData,"2.0.0",
+            new Dictionary<string,string>{{script,"return 2"},{required,"module Shared"},{overlap,"module Host"}});
+        installRelease(receiverGame,receiverData,"1.0.0",new Dictionary<string,string>{{script,"return 1"}});
+        WriteSyncFile(receiverGame,overlap,"module Receiver");
+        WriteSyncFile(receiverGame,unknown,"return true");
+        WriteSyncFile(receiverGame,settings,"return { local_value = 7 }");
+        WriteSyncFile(receiverGame,receiverOnly,"receiver-only mod");
+        WriteSyncFile(hostGame,same,"same outside package");
+        WriteSyncFile(receiverGame,same,"same outside package");
+        WriteSyncFile(hostGame,different,"host file");
+        WriteSyncFile(receiverGame,different,"receiver file");
+        WriteSyncFile(receiverGame,save,"local save");
+        WriteSyncFile(receiverGame,profile,"return { local_value = 42 }");
+        string blockedGame=OnlineTests.Fixture(root,"b"),blockedData=Safe.In(root,"bd");
+        var blockedState=installRelease(blockedGame,blockedData,"1.0.0",
+            new Dictionary<string,string>{{script,"return 1"},{registeredOld,"return 'old'" }});
+        string oldPack=Safe.In(root,"old.zip");
+        InstalledSnapshot.Create(oldPack,blockedState,new[]{"shared"},Catalog,blockedData,false,_=>{},allowMissing:true);
+        var installer=new InstalledSnapshotInstaller(blockedGame,blockedData,Catalog,true);
+        installer.Install(oldPack,Safe.Hash(oldPack),_=>{});
+
+        using(var host=Service(root,"dh",hostData,helper))
+        using(var receiver=Service(root,"dr",receiverData,helper))
+        using(var blocked=Service(root,"db",blockedData,helper)){
+            var sent=host.BeginDeferred(hostState,new[]{"shared"},true,compareBeforePack:true,modsOnly:true);
+            var accepted=receiver.Accept(host.Invitation(sent),receiverGame,true);
+            ConnectTo(receiver,host);
+            Wait(()=>receiver.HasSyncPreview(accepted)||sent.Error!=null,"Missing dirty recipient preview.");
+            Check(checks,sent.Error==null,"The host's files pass the installed-mod comparison.");
+            receiver.ChooseIncoming(accepted,false,review=>{
+                Check(checks,review.Different.Contains("Shared")&&review.GeneratedConfigs.Length==0&&
+                    review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==receiverOnly)).CanBackup&&
+                    !review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==unknown)).CanBackup&&
+                    review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==different)).Different&&
+                    !review.Extras.SelectMany(extra=>extra.Files).Any(file=>new[]{same,settings,save,profile}.Contains(file.Path)),
+                    "The comparison distinguishes an older release, receiver-only files, read-only conflicts, matching extras and private files.");
+                review.ReceiveOptions=new P2PReceiveOptions{UseHostVersions=true,BackupUpdates=true};
+                return new int[0];
+            }).GetAwaiter().GetResult();
+            Wait(()=>sent.Completed||accepted.Error!=null||sent.Error!=null,"Dirty recipient transfer did not finish.");
+            if(accepted.Error!=null||sent.Error!=null)throw new IOException(accepted.Error??sent.Error);
+            var incoming=receiver.InstalledManifest(accepted);
+            Check(checks,accepted.Completed&&sent.Completed&&incoming.Files.Count==3&&incoming.Files.All(file=>
+                Safe.Hash(Safe.In(receiverGame,file.Path))==Safe.Hash(Safe.In(hostGame,file.Path))),
+                "The recognized older version is replaced and the missing installed file arrives.");
+            Check(checks,File.ReadAllText(Safe.In(receiverGame,settings))=="return { local_value = 7 }"&&
+                File.ReadAllText(Safe.In(receiverGame,unknown))=="return true"&&File.Exists(Safe.In(receiverGame,receiverOnly))&&
+                FixedInstaller.SyncInventoryEntry(unknown,Safe.Hash(Safe.In(receiverGame,unknown)))&&
+                FixedInstaller.SyncInventoryEntry(receiverOnly,Safe.Hash(Safe.In(receiverGame,receiverOnly))),
+                "Local settings remain, and extra loadable files can still cause differences even after a successful transfer.");
+            var receiverInstaller=new InstalledSnapshotInstaller(receiverGame,receiverData,Catalog,true);
+            Check(checks,accepted.SyncBackupAvailable&&receiverInstaller.SyncBackups().Single().Item1==accepted.ReceiptId,
+                "One local backup covers known upgrades and unresolved same-path conflicts after transport cleanup.");
+            WriteSyncFile(receiverGame,overlap,"module LaterEdit");
+            bool refusal=false;
+            try{receiverInstaller.RestoreSyncBackup(accepted.ReceiptId);}catch(IOException){refusal=true;}
+            Check(checks,refusal&&File.ReadAllText(Safe.In(receiverGame,script))=="return 2",
+                "A file edited after receiving blocks restore without first modifying other files.");
+            WriteSyncFile(receiverGame,overlap,"module Host");
+            receiverInstaller.RestoreSyncBackup(accepted.ReceiptId);
+            receiver.MarkSyncBackupRestored(accepted.ReceiptId);
+            Check(checks,!accepted.SyncBackupAvailable&&!receiverInstaller.SyncBackups().Any()&&
+                File.ReadAllText(Safe.In(receiverGame,script))=="return 1"&&
+                File.ReadAllText(Safe.In(receiverGame,overlap))=="module Receiver"&&File.Exists(Safe.In(receiverGame,required)),
+                "Restore returns only the two replaced files and keeps the newly installed file.");
+
+            var cleanup=host.BeginDeferred(hostState,new[]{"shared"},true,compareBeforePack:true,modsOnly:true);
+            var backup=receiver.Accept(host.Invitation(cleanup),receiverGame,true);
+            ConnectTo(receiver,host);
+            Wait(()=>receiver.HasSyncPreview(backup)||cleanup.Error!=null,"Missing backup preview.");
+            receiver.ChooseIncoming(backup,true,review=>{
+                int selectable=Array.FindIndex(review.Extras,extra=>extra.Files.Any(file=>file.Path==receiverOnly));
+                int protectedIndex=Array.FindIndex(review.Extras,extra=>extra.Files.Any(file=>file.Path==unknown));
+                bool rejected=false;
+                try{receiver.SubmitSyncChoice(review,true,new[]{protectedIndex});}catch(IOException){rejected=true;}
+                Check(checks,rejected&&selectable>=0&&review.Extras[selectable].CanBackup&&File.Exists(Safe.In(receiverGame,receiverOnly)),
+                    "Full receive offers a backup before writing and rejects selection of a protected extra.");
+                review.ReceiveOptions=new P2PReceiveOptions{UseHostVersions=true};
+                return new[]{selectable};
+            }).GetAwaiter().GetResult();
+            Wait(()=>cleanup.Completed||backup.Error!=null||cleanup.Error!=null,"The selected backup did not finish.");
+            if(backup.Error!=null||cleanup.Error!=null)throw new IOException(backup.Error??cleanup.Error);
+            Check(checks,backup.Completed&&!backup.SyncBackupAvailable&&!receiverInstaller.SyncBackups().Any()&&
+                File.ReadAllText(Safe.In(receiverGame,overlap))=="module Host"&&!File.Exists(Safe.In(receiverGame,receiverOnly))&&
+                File.ReadAllText(Safe.In(receiverGame,save))=="local save"&&
+                File.ReadAllText(Safe.In(receiverGame,profile))=="return { local_value = 42 }"&&
+                File.ReadAllText(Safe.In(receiverGame,settings))=="return { local_value = 7 }"&&
+                File.Exists(Safe.In(receiverGame,same))&&
+                File.ReadAllText(Safe.In(receiverGame,different))=="receiver file",
+                "Only the checked extra is backed up; saves, presets, settings and shared/existing conflicts stay untouched.");
+            var differences=receiver.ReadSyncDifferences(backup);
+            Check(checks,differences.Any(item=>item.Path==unknown)&&differences.Any(item=>item.Path==different)&&
+                !differences.Any(item=>item.Path==receiverOnly)&&backup.SyncLocalExtrasKept==2,
+                "The receiver can see the remaining paths after completion.");
+            new FixedInstaller(Catalog,receiverGame,true).Undo(_=>{});
+            Check(checks,File.ReadAllText(Safe.In(receiverGame,receiverOnly))=="receiver-only mod",
+                "The existing undo restores the chosen extra byte for byte.");
+
+            var retry=host.BeginDeferred(hostState,new[]{"shared"},true,compareBeforePack:true,modsOnly:true);
+            var declined=blocked.Accept(host.Invitation(retry),blockedGame,true);
+            ConnectTo(blocked,host);
+            Wait(()=>blocked.HasSyncPreview(declined)||retry.Error!=null,"Missing obsolete-file recipient preview.");
+            blocked.ChooseIncoming(declined,false,review=>{
+                review.ReceiveOptions=new P2PReceiveOptions{UpdateKnown=true,BackupUpdates=true};
+                return new int[0];
+            }).GetAwaiter().GetResult();
+            Wait(()=>declined.Error!=null||declined.Completed||retry.Error!=null,"The old-file conflict was not reported.");
+            Check(checks,declined.Error!=null&&!declined.Completed&&!retry.Completed&&
+                declined.Error.Contains(registeredOld)&&
+                File.ReadAllText(Safe.In(blockedGame,script))=="return 1"&&
+                File.Exists(Safe.In(blockedGame,registeredOld))&&!File.Exists(Safe.In(blockedGame,required)),
+                "An obsolete file still owned by the old receipt blocks completion before replacing any files.");
+        }
+    }
+
+    internal static void RunInstalledPreset(string parent,string helper,string libraryRoot,string expectedIdsFile,string priorFixture=null){
+        string root=OnlineTests.NestedRoot(parent,"installed-preset-");
+        Directory.CreateDirectory(root);
+        string report=Path.Combine(root,"resultado-preset-instalado.json");
+        var checks=new List<string>();
+        try{
+            var catalog=FixedData.Load();
+            var library=new GeneralProjectStore(libraryRoot);
+            var project=library.Read(true).Projects.Single(item=>item.TemplateId==GeneralProjectStore.CyberpunkTemplate);
+            var state=library.Load(project,true);
+            var seed=GeneralModLibrary.Seed(catalog,new ModImportItem[0]);
+            GeneralModLibrary.RestoreKnownMappings(state.List,seed);
+            GeneralModLibrary.MergeBuiltInEntries(state,seed);
+            GeneralPresetProfiles.Project(state);
+            var preset=GeneralPresetProfiles.Selected(state);
+            var expected=new HashSet<string>(File.ReadAllLines(expectedIdsFile),StringComparer.Ordinal);
+            Check(checks,expected.Count>0&&expected.IsSubsetOf(preset.ModIds),"The independent reference belongs to the active preset.");
+            string game=priorFixture==null?OnlineTests.Fixture(root,"g"):Safe.In(priorFixture,"g");
+            string data=Path.Combine(root,"d");
+            var oldFiles=priorFixture==null?new Dictionary<string,string>():
+                Safe.Json.Deserialize<Dictionary<string,string>>(File.ReadAllText(Safe.In(priorFixture,"old-files.json")));
+            var absentFiles=priorFixture==null?new string[0]:File.ReadAllLines(Safe.In(priorFixture,"missing-files.txt"));
+            if(priorFixture!=null){
+                new InstalledSnapshotInstaller(game,data,catalog,true);
+                Check(checks,FixedData.GameBuild(game)==catalog.GameFileVersion,
+                    "The isolated recipient has the same game build metadata as the host catalog.");
+                Check(checks,File.Exists(Safe.In(game,".fixture-only"))&&oldFiles.Count>1&&absentFiles.Length>0,
+                    "The recipient is an isolated previous installation with older files and missing installed files.");
+                Check(checks,oldFiles.All(item=>Safe.Hash(Safe.In(game,item.Key))==item.Value)&&
+                    absentFiles.All(file=>!File.Exists(Safe.In(game,file))),"The receiver starts with the verified old hashes and missing files.");
+            }
+            var saved=new GeneralProjectStore(Path.Combine(root,"library"));
+            using(var host=new P2PService(Path.Combine(root,"h"),Path.Combine(root,"hs"),true))
+            using(var receiver=Service(root,"r",data,helper,catalog:catalog)){
+                host.EnableInstalledReceive(catalog,library.DataPath(project),false);
+                host.Start(_=>{},helper);host.SetPreparationState(state);
+                receiver.RegisterProject=session=>{saved.CreateReceived(session,data,catalog);return true;};
+                var sent=host.BeginDeferred(state,preset.ModIds,true,preset.Id,true,true,true);
+                if(priorFixture!=null){
+                    var expired=host.BeginDeferred(state,preset.ModIds,true,preset.Id,true,true,true);
+                    string previousCode=host.Invitation(expired);
+                    host.CancelSend(expired);
+                    var previous=receiver.Accept(previousCode,game,true);
+                    ConnectTo(receiver,host);ConnectTo(host,receiver);
+                    Wait(()=>host.UnmatchedInvitationId==P2PService.DiagnosticId(expired.Id),
+                        "A known peer could not reconnect on the old invitation.");
+                    Check(checks,expired.PayloadHash==null&&!receiver.TransferStatus(previous).Accepted,
+                        "An obsolete invitation cannot initiate transport.");
+                    receiver.PreserveInterrupted(previous);
+                }
+                var got=receiver.Accept(host.Invitation(sent),game,true);
+                if(priorFixture==null){ConnectTo(receiver,host);ConnectTo(host,receiver);}
+                Action<Func<bool>> wait=done=>{
+                    var timer=Stopwatch.StartNew();
+                    while(!done()){
+                        string error=sent.Error??got.Error??got.ProjectError;
+                        if(error!=null)throw new IOException(error);
+                        if(timer.Elapsed.TotalMinutes>20)throw new IOException("Timeout: "+sent.Stage+" / "+got.Phase);
+                        Thread.Sleep(300);
+                    }
+                };
+                wait(()=>receiver.HasSyncPreview(got));
+                receiver.ChooseIncoming(got,priorFixture==null,comparison=>{
+                    Check(checks,comparison.ModsOnly&&comparison.GeneratedConfigs.Length==0,"No generated settings were offered.");
+                    comparison.ReceiveOptions=new P2PReceiveOptions{UseHostVersions=true,BackupUpdates=true};
+                    return new int[0];
+                }).GetAwaiter().GetResult();
+                wait(()=>got.ListImported&&sent.Completed);
+                var manifest=receiver.InstalledManifest(got);
+                var imported=saved.Load(saved.Read().Projects.Single(),true);
+                var actual=new HashSet<string>(manifest.List.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+                Check(checks,actual.SetEquals(expected),"All expected installed mod IDs arrived.");
+                Check(checks,manifest.Files.All(file=>file.Kind=="file"&&!file.Generated&&
+                    Safe.Hash(Safe.In(game,file.Path))==file.Sha256),"Every installed file matches the verified host package.");
+                Check(checks,manifest.List.Mods.All(mod=>imported.List.Mods.Any(item=>item.Id==mod.Id)&&
+                    imported.SnapshotReceipts[mod.Id+"/"+mod.DefaultVariant]==got.ReceiptId),"All received mods are registered with their installed variant.");
+                Check(checks,imported.SelectedPreset==preset.Id&&expected.All(id=>
+                    imported.ManualUpdateMods.Contains(id)==state.ManualUpdateMods.Contains(id)),"Preset selection and update preferences match.");
+                Check(checks,new HashSet<string>(imported.List.Presets.Select(p=>p.Id),StringComparer.Ordinal).SetEquals(state.List.Presets.Select(p=>p.Id))&&
+                    imported.List.Presets.All(p=>new HashSet<string>(p.ModIds,StringComparer.Ordinal).SetEquals(state.List.Presets.Single(sourcePreset=>sourcePreset.Id==p.Id).ModIds)),
+                    "Every preset and its membership are present in the received project.");
+                var downloaded=manifest.Files.Where(file=>!file.ReuseLocal).ToArray();
+                int restored=0;
+                if(priorFixture!=null){
+                    Check(checks,host.UnmatchedInvitationId==null&&sent.Recipients.Length==1,
+                        "The same peer completed the new invitation without reconfiguring its route.");
+                    Check(checks,downloaded.All(file=>file.Owners.Any(owner=>expected.Contains(owner.Split('/')[0])))&&
+                        absentFiles.All(path=>downloaded.Any(file=>file.Path==path))&&
+                        oldFiles.Keys.All(path=>downloaded.Any(file=>file.Path==path)),
+                        "The payload includes changed and missing files from the chosen preset.");
+                    var installer=new InstalledSnapshotInstaller(game,data,catalog,true);
+                    var backup=installer.SyncBackups().Single();
+                    Check(checks,got.SyncBackupAvailable&&backup.Item1==got.ReceiptId,"One restorable backup survived transport cleanup.");
+                    installer.RestoreSyncBackup(got.ReceiptId);
+                    Check(checks,oldFiles.All(item=>Safe.Hash(Safe.In(game,item.Key))==item.Value)&&
+                        manifest.Files.Where(file=>!oldFiles.ContainsKey(file.Path))
+                            .All(file=>Safe.Hash(Safe.In(game,file.Path))==file.Sha256),
+                        "Restore reverts exactly the old files and keeps every other file, including newly installed files.");
+                    restored=oldFiles.Count;
+                }
+                Safe.WriteJson(report,new{Passed=true,Mods=actual.Count,Files=manifest.Files.Count,Presets=imported.List.Presets.Select(p=>p.Name),
+                    DownloadedFiles=downloaded.Length,DownloadedBytes=downloaded.Sum(file=>file.Size),Restored=restored,NewFiles=absentFiles.Length,Tests=checks});
+            }
+        }catch(Exception ex){Safe.WriteJson(report,new{Passed=false,Tests=checks,Error=ex.ToString()});throw;}
+    }
+
     internal static void RunExact(string parent,string helper){
         string root=OnlineTests.NestedRoot(parent,"exact-");Directory.CreateDirectory(root);
         string result=Path.Combine(root,"resultado-p2p-exact.json");
@@ -582,6 +911,27 @@ internal static class GeneralP2PLifecycleTests {
                 Check(checks,excluded.GeneratedConfigs.Length==0&&reason.Contains("Lua")&&!friend.HasSyncChoice(localSettings)&&
                     File.ReadAllText(Safe.In(to,settings))=="return { sensitivity = 7 }",
                     "Opting out keeps local settings and a divergent Lua prevents a false exact completion.");
+                WriteSyncFile(to,unknown,"receiver-only mod");
+                File.Delete(Safe.In(to,pinned));
+                foreach(bool full in new[]{true,false}){
+                    var simple=host.BeginDeferred(state,new[]{"Extra"},true,compareBeforePack:true,modsOnly:true);
+                    var target=friend.Accept(host.Invitation(simple),to,true);
+                    ConnectTo(friend,host);
+                    Wait(()=>{if(simple.Error!=null)throw new IOException(simple.Error);return friend.HasSyncPreview(target);},"Missing mods-only preview.");
+                    friend.ChooseIncoming(target,full,review=>{
+                        Check(checks,review.ModsOnly&&!review.Exact&&review.Extras.Any(extra=>extra.Files.Any(file=>file.Path==unknown))&&review.GeneratedConfigs.Length==0,
+                            "A simple invitation flags local extras and does not request host settings.");
+                        review.ReceiveOptions=new P2PReceiveOptions{UpdateKnown=true,BackupUpdates=true};
+                        return new int[0];
+                    }).GetAwaiter().GetResult();
+                    Wait(()=>{
+                        if(simple.Error!=null||target.Error!=null)throw new IOException("Simple sync: "+simple.Error+" "+target.Error);
+                        return simple.Completed&&target.Completed;
+                    },"Simple sync did not finish.");
+                    Check(checks,friend.InstalledManifest(target).ModsOnly&&Safe.Hash(Safe.In(to,pinned))==Safe.Hash(Safe.In(from,pinned))&&File.ReadAllText(Safe.In(to,unknown))=="receiver-only mod"&&
+                        File.ReadAllText(Safe.In(to,settings))=="return { sensitivity = 7 }",
+                        "Simple sync preserves the local config and extra mod in "+(full?"full":"differential")+" mode.");
+                }
             }
             Safe.WriteJson(result,new{Passed=true,Tests=checks});
         }catch(Exception error){

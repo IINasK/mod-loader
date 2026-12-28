@@ -32,6 +32,39 @@ internal static class GeneralP2PUiTests {
         }
     }
 
+    static void CheckNightCoopReview(string root,string theme,string locale,Action<bool,string> check){
+        const string removable="archive/pc/mod/extra.archive",protectedPath="mods/local/info.json";
+        var comparison=new P2PSyncComparison{ModsOnly=true,NightCoop=true,Extras=new[]{
+            new P2PSyncExtra{Name="Extra",BackupAllowed=true,Files=new[]{new OwnedChange{Path=removable}}},
+            new P2PSyncExtra{Name="Local",ReviewOnly=true,Files=new[]{new OwnedChange{Path=protectedPath}}}
+        }};
+        using(var prompt=new GeneralSyncReviewDialog(comparison)){
+            prompt.StartPosition=FormStartPosition.Manual;
+            prompt.Location=new Point(-30000,-30000);
+            prompt.Show();
+            Application.DoEvents();
+            var available=Find<CheckedListBox>(prompt,"SyncExtraMods");
+            var preserved=Find<ListBox>(prompt,"SyncExternalFiles");
+            var paths=Find<TextBox>(prompt,"SyncExtraPaths");
+            var backup=Find<Button>(prompt,"RemoveSelectedSyncExtras");
+            check(Inside(paths,prompt.Content)&&Inside(backup,prompt.Content)&&!backup.Enabled,
+                "NightCoop review shows paths and starts with no backup selected: "+theme+"/"+locale);
+            preserved.SelectedIndex=0;
+            check(paths.Text==protectedPath&&!(preserved is CheckedListBox)&&!backup.Enabled,
+                "Protected extras have visible paths and cannot be checked: "+theme+"/"+locale);
+            available.SelectedIndex=0;
+            available.SetItemChecked(0,true);
+            check(paths.Text==removable&&backup.Enabled&&prompt.SelectedExtras.SequenceEqual(new[]{0}),
+                "Checking an eligible extra enables backup of exactly that item: "+theme+"/"+locale);
+            if(theme=="dark"&&locale=="pt"){
+                using(var image=new Bitmap(prompt.Width,prompt.Height)){
+                    prompt.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
+                    image.Save(Path.Combine(root,"nightcoop-extras.png"));
+                }
+            }
+        }
+    }
+
     internal static int Run(string parent){
         string root=OnlineTests.NestedRoot(parent,"p2p-ui-");Directory.CreateDirectory(root);var checks=new List<string>();
         Action<bool,string> check=(ok,text)=>{if(!ok)throw new IOException(text);checks.Add(text);};
@@ -49,6 +82,7 @@ internal static class GeneralP2PUiTests {
                 foreach(string theme in new[]{"light","light-red","dark","black"})foreach(string locale in new[]{"pt","en"}){
                     GeneralStyle.UseTheme(theme);GeneralStyle.Language=locale;GeneralStyle.AnimationsEnabled=false;
                     CheckConnectionPrompt(root,theme,locale,check);
+                    CheckNightCoopReview(root,theme,locale,check);
                     using(var dialog=new GeneralP2PDialog(service,state,catalog,false,()=>System.Threading.Tasks.Task.FromResult(foundGames))){
                         dialog.ShowInTaskbar=false;dialog.StartPosition=FormStartPosition.Manual;dialog.Location=new Point(-30000,-30000);dialog.Show();
                         // The test supplies the transfer status explicitly.
@@ -59,10 +93,8 @@ internal static class GeneralP2PUiTests {
                         check(!Find<Button>(dialog,"p2p-copy").Enabled,"Empty invitation is not copyable: "+theme+locale);
                         var generate=Find<Button>(dialog,"modpack-generate");check(generate.Enabled&&!service.Engine.Running,"Offline modpack generation is available without a running P2P engine: "+theme+locale);
                         check(!connect.Enabled&&dialog.Content.Controls.Find("p2p-pause",true).Length==0&&!destination.Visible,"Estado inicial oferece Conectar sem lista de sessões ou pausa vazia: "+theme+locale);
-                        var settings=Find<CheckBox>(dialog,"p2p-send-configs");
-                        check(settings.Visible&&!settings.Checked&&!Find<LinkLabel>(dialog,"p2p-select-configs").Visible&&
-                            settings.RectangleToScreen(settings.ClientRectangle).Bottom<=output.RectangleToScreen(output.ClientRectangle).Top,
-                            "A opção de enviar configurações aparece antes do convite e começa desmarcada: "+theme+locale);
+                        check(dialog.Content.Controls.Find("p2p-send-configs",true).Length==0&&dialog.Content.Controls.Find("p2p-send-purpose",true).Length==0,
+                            "O convite usa apenas os arquivos instalados dos mods: "+theme+locale);
                         check(!Children(dialog.Content).OfType<ListBox>().Any(),"Nenhuma lista adicional ao abrir: "+theme+locale);
                         var offered=new P2PInvite{Device=String.Join("-",Enumerable.Repeat("AAAAAAA",8)),Folder="ml-"+new string('a',32),ManifestHash=new string('b',64),Kind="offer",Name="Pacote do amigo",Mode="installed-zip",Size=1024};input.Text=offered.Encode();output.Text=offered.Encode();Application.DoEvents();
                         check(destination.Visible&&destination.ReadOnly&&Find<Button>(dialog,"p2p-folder").Enabled,"Colar convite mostra destino local e escolha de pasta antes de conectar: "+theme+locale);
@@ -166,9 +198,16 @@ internal static class GeneralP2PUiTests {
                         var status=Find<Label>(cards[1],"p2p-transfer-status");
                         check(status.Text.Contains(locale=="pt"?"Mods fora do pacote":"Mods outside the pack")&&status.Text.EndsWith("2"),
                             "An incomplete pack identifies the missing count: "+theme+locale);
-                        incoming.ModsOutsidePack=0;
+                        incoming.ModsOnly=true;update();
+                        check(status.Text.Contains(locale=="pt"?"Itens só no catálogo: 2":"Catalog-only items: 2"),
+                            "A complete mods-only transfer distinguishes catalog entries without installed files: "+theme+locale);
+                        incoming.ModsOnly=false;incoming.ModsOutsidePack=0;
                         update();
                         check(status.Text==GeneralP2PDialog.InstalledMessage,"Verified install and saved project show readiness: "+theme+locale);
+                        incoming.SyncBackupAvailable=true;update();
+                        check(Find<Button>(cards[1],"p2p-restore-backup").Visible,
+                            "The received transfer offers restore when its backup exists: "+theme+locale);
+                        incoming.SyncBackupAvailable=false;
                         incoming.ListImported=false;incoming.ModsOutsidePack=null;
                         update();
                         var viewport=Find<GeneralScrollView>(dialog,"p2p-cards");
@@ -230,6 +269,10 @@ internal static class GeneralP2PUiTests {
                                 "The host sees the active receiver check on one bar with no transfer controls before the pack exists.");
                             check(Find<Label>(activeCard,"p2p-transfer-status").Text.Contains(locale=="pt"?"já escolheu":"friend chose"),
                                 "The sender card acknowledges a quick choice while the receiver compares files.");
+                            activeSend.Error="Pacote incompleto";update();
+                            check(!friendCheck.Visible&&Find<Label>(activeCard,"p2p-transfer-status").Text==activeSend.Error,
+                                "A failed sender preparation hides the stale remote comparison.");
+                            activeSend.Error=null;
                             activeSend.SyncProgress=null;
                             activeSend.Recipients[0].SyncChoicePhase="choice_sent";update();
                             check(friendCheck.Visible&&friendCheck.Caption.StartsWith("Host (you)")&&friendCheck.Indeterminate,
@@ -302,6 +345,10 @@ internal static class GeneralP2PUiTests {
                         var fullPack=Find<Button>(cards[1],"p2p-full");
                         check(updateMods.Visible&&updateMods.Enabled&&fullPack.Visible&&fullPack.Enabled,
                             "After connecting, both choices are immediately visible before the host preview arrives: "+theme+locale);
+                        views[incoming].HostDecision=P2PService.HostPreparationFailed;update();
+                        check(!active.Visible&&!fullPack.Enabled&&receiveStatus.Text.Contains(locale=="pt"?"Falha":"failed"),
+                            "A failure on the host stops the receiver progress and disables the download choice.");
+                        views[incoming].HostDecision=P2PService.HostApproved;
                         incoming.SyncMode=2;
                         views[incoming].HostScan=new P2PSyncProgress{Done=3,Total=10};
                         update();
@@ -336,7 +383,9 @@ internal static class GeneralP2PUiTests {
                             image.Save(Path.Combine(root,"p2p-comparison-"+theme+"-"+locale+".png"),System.Drawing.Imaging.ImageFormat.Png);
                         }
                         incoming.Lifecycle=true;
-                        using(var diagnostics=new GeneralP2PDiagnosticDialog(service,incoming)){
+                        outgoing.Lifecycle=true;
+                        outgoing.ConnectedUtc=DateTime.UtcNow.AddHours(1).ToString("o");
+                        using(var diagnostics=new GeneralP2PDiagnosticDialog(service)){
                             diagnostics.Show(dialog);
                             Application.DoEvents();
                             var sendReport=Find<Button>(diagnostics,"p2p-diagnostic-send");

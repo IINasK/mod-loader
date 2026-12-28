@@ -23,8 +23,21 @@ internal static class GeneralP2PAutomaticTests {
         string game=Path.Combine(root,"game"),target=Path.Combine(root,"target"),data=Path.Combine(root,"data"),receivedData=Path.Combine(root,"received"),archive=Path.Combine(root,"original.zip");Directory.CreateDirectory(game);Directory.CreateDirectory(target);File.WriteAllText(Path.Combine(target,".fixture-only"),"test");
         using(var zip=ZipFile.Open(archive,ZipArchiveMode.Create))using(var output=new StreamWriter(zip.CreateEntry("mods/test.txt").Open()))output.Write("automatic acceptance");
         var state=new GeneralModState{Destination=game,Theme="black"};state.List.Mods.Add(new GeneralModEntry{Id="fixture",Name="Fixture",DefaultVariant="default",Variants=new List<GeneralModVariant>{new GeneralModVariant{Id="default",Name="Main",Sources=new List<string>{archive}}}});
+        state.ManualUpdateMods.Add("fixture");
+        state.List.Mods[0].Description="Descrição do anfitrião";
         const string alternate="https://www.nexusmods.com/cyberpunk2077/mods/33230?tab=files&file_id=162991";
         state.List.Mods[0].Variants.Add(new GeneralModVariant{Id="alternate",Name="Alternate",Sources=new List<string>{alternate}});
+        const string otherSource="https://github.com/example/coop-fixture/releases/download/v1.0/extra.zip";
+        state.List.Mods.Add(new GeneralModEntry{Id="other",Name="Other preset mod",DefaultVariant="default",
+            Variants=new List<GeneralModVariant>{new GeneralModVariant{Id="default",Name="Main",Sources=new List<string>{otherSource}}}});
+        state.List.Presets.Add(new GeneralModPreset{Id="other-preset",Name="Outro DLC",ModIds=new List<string>{"other"}});
+        state.List.Presets.Add(new GeneralModPreset{Id="shared-preset",Name="Com DLC",ModIds=new List<string>{"fixture"}});
+        state.ManualUpdateMods.Add("other");
+        state.SelectedPreset="shared-preset";state.ProjectName="Projeto de teste";
+        string otherArchive=Path.Combine(root,"extra.zip");
+        using(var zip=ZipFile.Open(otherArchive,ZipArchiveMode.Create))
+        using(var output=new StreamWriter(zip.CreateEntry("mods/other.txt").Open()))output.Write("other preset content");
+        new GeneralModInstaller(game,Path.Combine(data,"Instalacoes")).Install(otherArchive,"other/default/0/"+otherSource,_=>{});
         new GeneralModInstaller(game,Path.Combine(data,"Instalacoes")).Install(archive,"fixture/default/0/"+archive,_=>{});File.Delete(archive);
         var library=new GeneralModLibrary(Path.Combine(root,"state.json"));library.Save(state);check(library.Load().Theme=="black","Black theme persists in project state.");var projects=new GeneralProjectStore(Path.Combine(root,"projects"));projects.SavePreferences("black","pt",null);check(projects.Read().Theme=="black","Black theme persists in the home preferences.");
         using(var sender=new P2PService(Path.Combine(root,"sender"),Path.Combine(root,"send-files"),true))using(var receiver=new P2PService(Path.Combine(root,"receiver"),Path.Combine(root,"receive-files"),true)){
@@ -51,14 +64,9 @@ internal static class GeneralP2PAutomaticTests {
                     Directory.CreateDirectory(Path.GetDirectoryName(configLocal));File.WriteAllText(configLocal,"return { scale = 3 }");
                     var inventory=new ModOutputIndex(data,game);
                     inventory.Reconcile(new[]{new P2PSyncDifference{ModId="fixture",Path=configPath,Kind="associated",LocalInModFolder=true}});
-                    var configBox=(CheckBox)dialog.Content.Controls.Find("p2p-send-configs",true).Single();
-                    var configLink=dialog.Content.Controls.Find("p2p-select-configs",true).Single();
-                    configBox.AccessibilityObject.DoDefaultAction();
-                    await Wait(()=>copy.Enabled&&configLink.Visible,"No settings were selected by the host checkbox.");
-                    check(sent.GeneratedConfigSelection.Single().Path==configPath,"Checking the host option includes an indexed, portable Lua setting before copying.");
-                    configBox.AccessibilityObject.DoDefaultAction();
-                    await Wait(()=>copy.Enabled&&!configLink.Visible,"Clearing the checkbox left the settings selection active.");
-                    check(sent.GeneratedConfigSelection.Length==0,"Clearing the host option removes the selection from the invitation.");
+                    check(sent.ModsOnly&&(sent.GeneratedConfigSelection==null||sent.GeneratedConfigSelection.Length==0)&&
+                        dialog.Content.Controls.Find("p2p-send-configs",true).Length==0,
+                        "New invitations transfer the installed mods without the generated settings.");
                     string offer=output.Text;copy.PerformClick();
                     await Wait(()=>Clipboard.GetText()==offer,"Copying the invitation did not finish.");
                     check(sent.Automatic,"Opening fills a copy-only automatic invitation.");
@@ -131,7 +139,15 @@ internal static class GeneralP2PAutomaticTests {
                         "The per-invite approval folders are cleaned after the transfer.");
                     check(receivedSounds==2&&hostFinished==1,"Download, installation and confirmed send signal completion once per milestone.");
                     var imported=libraryReceived.Load(libraryReceived.Read().Projects.Single());
-                    var mod=imported.List.Mods.Single();
+                    var mod=imported.List.Mods.Single(item=>item.Id=="fixture");
+                    check(imported.SelectedPreset=="shared-preset"&&imported.List.Presets.Count==2&&
+                        imported.List.Presets.Single(preset=>preset.Id=="other-preset").ModIds.SequenceEqual(new[]{"other"})&&
+                        imported.List.Mods.Single(item=>item.Id=="other").Variants.Single().Sources.SequenceEqual(new[]{otherSource})&&
+                        imported.ManualUpdateMods.Contains("other")&&
+                        !File.Exists(Safe.In(target,"mods/other.txt"))&&accepted.ModsOutsidePack==0,
+                        "The whole project imports with both presets, while only the chosen preset is installed and counted.");
+                    check(mod.Name=="Fixture"&&mod.Description=="Descrição do anfitrião"&&imported.ManualUpdateMods.Contains(mod.Id)&&
+                        !File.Exists(Safe.In(target,configPath)),"The saved project retains the host's mod name, description and update choice, and excludes generated Lua.");
                     check(mod.Tags.Contains("From Nexus")&&mod.Variants.Single(v=>v.Id=="alternate").SourceInfo[alternate].NexusChecked&&
                         imported.SnapshotReceipts.ContainsKey(mod.Id+"/"+mod.DefaultVariant),
                         "The whole imported list is reviewed, including alternate Nexus sources, and installed mods retain Mod Loader recognition.");

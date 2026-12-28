@@ -16,7 +16,7 @@ internal sealed class GeneralOptionsDialog : GeneralDialog {
     internal string DownloadFolder { get; private set; }
     internal string Destination { get; private set; }
 
-    internal GeneralOptionsDialog(string theme, string language, string folder, Func<DownloadCache.CleanupPlan> previewCleanup = null,string installationFolder=null,Func<string,FixedInstaller.SaveBackupCleanup> previewSaveBackups=null)
+    internal GeneralOptionsDialog(string theme, string language, string folder, Func<DownloadCache.CleanupPlan> previewCleanup = null,string installationFolder=null,Func<string,FixedInstaller.SaveBackupCleanup> previewSaveBackups=null,Func<GeneralOptionsDialog,Task> restoreP2P=null)
         : base(T("Opções", "Options")) {
         projectOptions=installationFolder!=null;
         bool showSaveCleanup=previewSaveBackups!=null&&!String.IsNullOrWhiteSpace(installationFolder)&&
@@ -81,11 +81,20 @@ internal sealed class GeneralOptionsDialog : GeneralDialog {
         var report=GeneralStyle.Button(T("Reportar erro","Report a problem"),ShowSessionReport);
         report.Name="ReportSessionError";maintenance.Controls.Add(report);
         layout.Controls.Add(maintenance,0,5);
+        if(restoreP2P!=null){
+            var backups=GeneralTableDialogLayout.Commands();
+            var restore=GeneralStyle.Button(T("Restaurar backup P2P","Restore P2P backup"),async()=>await restoreP2P(this));
+            restore.Name="RestoreP2PBackup";
+            backups.Controls.Add(restore);
+            layout.Controls.Add(backups,0,6);
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));layout.RowCount=8;
+            ClientSize=new Size(ClientSize.Width,ClientSize.Height+52);
+        }
 
         var commands=GeneralTableDialogLayout.Commands();
         var save=GeneralStyle.Button(T("Salvar","Save"),Save,true);
         var cancel=GeneralStyle.Button(T("Cancelar","Cancel"),()=>Complete(DialogResult.Cancel));
-        commands.Controls.Add(save);commands.Controls.Add(cancel);layout.Controls.Add(commands,0,6);
+        commands.Controls.Add(save);commands.Controls.Add(cancel);layout.Controls.Add(commands,0,restoreP2P==null?6:7);
         AcceptButton=save;CancelButton=cancel;
         GeneralStyle.Apply(this,GeneralStyle.Dark);
         this.folder.BorderStyle=destination.BorderStyle=BorderStyle.None;

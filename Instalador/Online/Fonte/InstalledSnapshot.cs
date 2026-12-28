@@ -10,15 +10,19 @@ using System.Text.RegularExpressions;
 public sealed class InstalledSnapshotManifest {
     public int Schema=1;
     public int HostConfigProtocol;
+    public bool ModsOnly;
+    internal bool RequiresMirror { get { return TemplateId==GeneralProjectStore.CyberpunkTemplate&&!ModsOnly; } }
     public string Name,Game,GameFileVersion,TemplateId,ProjectName,BodyChoice;
     public bool TemplateSubset;
     public GeneralModList List=new GeneralModList();
     public GeneralModList Project;
     public Dictionary<string,string> SyncGameInventory;
+    public Dictionary<string,string> NightCoopExtraHashes;
     public string OutsideModFingerprint;
     public string[] OutsideFolderIds;
     public Dictionary<string,string> OutsideLuaSettings;
     public List<string> ManualUpdateMods;
+    public List<string> ProjectManualUpdateMods;
     public List<SnapshotOutputScope> OutputScopes=new List<SnapshotOutputScope>();
     public List<InstalledSnapshotFile> Files=new List<InstalledSnapshotFile>();
 }
@@ -78,7 +82,7 @@ public static partial class InstalledSnapshot {
         return mod;
     }
     public static InstalledSnapshotManifest Inspect(GeneralModState state,IEnumerable<string> ids,FixedCatalog catalog,string appData,bool includeConfigs,bool allowMissing=false,Action checkpoint=null,
-        Func<string,string,string,bool> skipProblem=null,Action<int,int,string> inspectProgress=null,bool includeUpdatePreferences=false) {
+        Func<string,string,string,bool> skipProblem=null,Action<int,int,string> inspectProgress=null,bool includeUpdatePreferences=false,bool requireInstalledDependencies=false) {
         if(state==null||state.List==null||ids==null||String.IsNullOrWhiteSpace(state.Destination))throw new IOException("Escolha uma pasta de instalação e um preset.");
         string root=Path.GetFullPath(state.Destination);Safe.NoLinks(root);
         if(!Directory.Exists(root))throw new IOException("Pasta de instalação ausente.");
@@ -243,6 +247,7 @@ public static partial class InstalledSnapshot {
         }
         if(inspectProgress!=null)inspectProgress(entries.Count,entries.Count,null);
         if(problems.Count>0)throw new InstalledSnapshotReviewException(problems);
+        var verifiedMods=requireInstalledDependencies?list.Mods.ToArray():null;
         if(cyberpunk&&skipProblem!=null){
             var includedRecipes=new HashSet<string>(list.Mods.Select(m=>catalogOwnership.RecipeId(m,m.Variants[0])).Where(id=>id!=null),StringComparer.Ordinal);
             var removed=new HashSet<string>(StringComparer.Ordinal);
@@ -267,6 +272,11 @@ public static partial class InstalledSnapshot {
                     manifest.Files.RemoveAll(file=>file.Owners.Count==0);
                 }
             }while(omitted>0);
+        }
+        if(verifiedMods!=null){
+            var retained=new HashSet<string>(list.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+            var missing=verifiedMods.Where(mod=>!retained.Contains(mod.Id)).Select(mod=>mod.Name).ToArray();
+            if(missing.Length>0)throw new IOException(GeneralStyle.T("Dependências ausentes para: ","Missing dependencies for: ")+String.Join(", ",missing));
         }
         list.Categories=state.List.Categories.Concat(list.Mods.Where(m=>!String.IsNullOrWhiteSpace(m.Category)).Select(m=>m.Category)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         foreach(string category in list.Categories) {string description;if(state.List.CategoryDescriptions.TryGetValue(category,out description))list.CategoryDescriptions[category]=description;}
@@ -486,6 +496,16 @@ public static partial class InstalledSnapshot {
         var manual=manifest.ManualUpdateMods;
         if(manual!=null&&(manual.Count>ids.Count||manual.Distinct(StringComparer.Ordinal).Count()!=manual.Count||manual.Any(id=>!ids.Contains(id))))
             throw new IOException("Preferências de atualização fora dos mods do pacote.");
+        var projectManual=manifest.ProjectManualUpdateMods;
+        if(projectManual!=null){
+            if(!manifest.ModsOnly||manifest.Project==null||manifest.Project.Mods==null||manifest.Project.Mods.Any(mod=>mod==null))
+                throw new IOException("Preferências de atualização inválidas no projeto recebido.");
+            var projectIds=new HashSet<string>(manifest.Project.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+            if(projectManual.Count>projectIds.Count||
+                projectManual.Distinct(StringComparer.Ordinal).Count()!=projectManual.Count||projectManual.Any(id=>!projectIds.Contains(id))||
+                !new HashSet<string>(projectManual.Where(ids.Contains),StringComparer.Ordinal).SetEquals(manual??new List<string>()))
+                throw new IOException("Preferências de atualização inválidas no projeto recebido.");
+        }
         foreach(var mod in manifest.List.Mods)
             if(mod.Variants.Single().RequiredMods.Any(id=>!ids.Contains(id)))
                 throw new IOException("Dependência vinculada não incluída: "+mod.Name+".");

@@ -16,6 +16,7 @@ internal sealed partial class P2PService {
         lock(session)lock(startGate) {
             if(disposed||session.Mode!="installed-zip"||!session.Completed||session.Stage!=null||
                 session.NextCleanupUtc>DateTime.UtcNow)return;
+            if(!session.Sender&&session.ModsOnly&&session.Phase!="installed")return;
             if(session.Sender&&session.Lifecycle&&
                 (session.Recipients.Length==0||session.Recipients.Any(peer=>!Terminal(peer.Phase))))return;
             if(!session.Sender&&(installedCatalog==null||installedData==null||session.ReceiptId==null))return;

@@ -61,7 +61,10 @@ public static partial class InstalledSnapshot {
     internal static int CountOutsidePack(InstalledSnapshotManifest manifest){
         if(manifest.Project==null)return 0;
         var included=new HashSet<string>(manifest.List.Mods.Select(GeneralModLibrary.ChoiceKey),StringComparer.Ordinal);
-        return manifest.Project.Mods.Select(GeneralModLibrary.ChoiceKey).Distinct(StringComparer.Ordinal).Count(key=>!included.Contains(key));
+        var selected=manifest.ModsOnly?manifest.Project.Presets.FirstOrDefault():null;
+        var members=selected==null?null:new HashSet<string>(selected.ModIds,StringComparer.Ordinal);
+        return manifest.Project.Mods.Where(mod=>members==null||members.Contains(mod.Id))
+            .Select(GeneralModLibrary.ChoiceKey).Distinct(StringComparer.Ordinal).Count(key=>!included.Contains(key));
     }
     internal static bool Uninstalled(GeneralModState state,GeneralModEntry mod,GeneralModVariant variant,FixedCatalog catalog,string root,string appData){
         string work=Owner(mod,variant);

@@ -730,6 +730,8 @@ static class OnlineProgram {
         if(args.Length==2&&args[0]=="--self-test-storage"){GeneralModWindow.RunStorageTests(args[1]);return 0;}
         if(args.Length==2&&args[0]=="--self-test-save-backups"){OnlineStorageTests.Run(args[1]);return 0;}
         if(args.Length==3&&args[0]=="--self-test-p2p-sync"){GeneralP2PLifecycleTests.RunSync(args[1],args[2]);return 0;}
+        if(args.Length==3&&args[0]=="--self-test-p2p-clean"){GeneralP2PLifecycleTests.RunClean(args[1],args[2]);return 0;}
+        if((args.Length==5||args.Length==6)&&args[0]=="--self-test-installed-preset"){GeneralP2PLifecycleTests.RunInstalledPreset(args[1],args[2],args[3],args[4],args.Length==6?args[5]:null);return 0;}
         if(args.Length==3&&args[0]=="--self-test-p2p-exact"){GeneralP2PLifecycleTests.RunExact(args[1],args[2]);return 0;}
         if(args.Length==3&&args[0]=="--self-test-nightcoop"){NightCoopReleaseTests.Run(args[1],args[2]);return 0;}
         if(args.Length==3&&args[0]=="--self-test-p2p-engine"){GeneralP2PLifecycleTests.RunEngine(args[1],args[2]);return 0;}

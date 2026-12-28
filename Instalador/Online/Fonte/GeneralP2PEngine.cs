@@ -298,22 +298,33 @@ internal sealed class SyncthingEngine : IDisposable {
         catch(InvalidOperationException){return null;}
     }
     internal void ConfigurePeer(string id,string endpoint=null){ConfigurePeerAddresses(id,new[]{endpoint??"dynamic"});}
-    internal void EnsurePeer(string id){
-        try{Get("config/devices/"+id);}
+    Dictionary<string,object> ReadPeer(string id){
+        if(!P2PInvite.DeviceValid(id)||id==Device)throw new IOException("Escolha o convite do outro computador.");
+        try{return Get("config/devices/"+id);}
         catch(WebException ex){
             var response=ex.Response as HttpWebResponse;
             if(response==null||response.StatusCode!=HttpStatusCode.NotFound)throw;
             response.Dispose();
-            ConfigurePeer(id);
+            return null;
         }
     }
-    internal void ConfigurePeerWithRelay(string id,string relay){
-        string endpoint=ResolveRelay(relay);
-        ConfigurePeerAddresses(id,endpoint==null?new[]{"dynamic"}:new[]{endpoint,"dynamic"});
+    internal void EnsurePeer(string id){
+        if(ReadPeer(id)==null)ConfigurePeer(id);
     }
-    void ConfigurePeerAddresses(string id,string[] addresses){
+    internal void ConfigurePeerWithRelay(string id,string relay){
+        var device=ReadPeer(id);
+        object configured;
+        var previous=device!=null&&device.TryGetValue("addresses",out configured)?configured as System.Collections.IEnumerable:null;
+        string endpoint=ResolveRelay(relay);
+        var addresses=(previous==null?Enumerable.Empty<string>():previous.Cast<object>().OfType<string>())
+            .Where(address=>!String.IsNullOrWhiteSpace(address)&&
+                (endpoint==null||!address.StartsWith("relay://",StringComparison.OrdinalIgnoreCase)))
+            .Concat(endpoint==null?new[]{"dynamic"}:new[]{endpoint,"dynamic"}).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        ConfigurePeerAddresses(id,addresses,device);
+    }
+    void ConfigurePeerAddresses(string id,string[] addresses,Dictionary<string,object> device=null){
         if(!P2PInvite.DeviceValid(id)||id==Device)throw new IOException("Escolha o convite do outro computador.");
-        var device=Get("config/defaults/device");device["deviceID"]=id;device["name"]="Mod Loader peer";device["introducer"]=false;device["autoAcceptFolders"]=false;
+        device=device??Get("config/defaults/device");device["deviceID"]=id;device["name"]="Mod Loader peer";device["introducer"]=false;device["autoAcceptFolders"]=false;
         device["addresses"]=addresses;Request("PUT","config/devices/"+id,device);
     }
     internal void ConfigureFolder(string id,string path,string name,bool sender,string peer=null){

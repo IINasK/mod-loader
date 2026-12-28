@@ -168,7 +168,7 @@ internal sealed class GeneralProjectStore {
             var receivedDefinitions=state.List.Mods.ToDictionary(m=>m.Id,StringComparer.Ordinal);
             GeneralPresetProfiles.Project(state);
             state.ReceivedPreset=state.SelectedPreset;
-            BindReceivedVariants(state,manifest,session.ReceiptId,receivedDefinitions,session.ReceiveOptions!=null&&session.ReceiveOptions.Exact);
+            BindReceivedVariants(state,manifest,session.ReceiptId,receivedDefinitions,manifest.ModsOnly||session.ReceiveOptions!=null&&session.ReceiveOptions.Exact);
             try{new ModOutputIndex(data,session.Destination).CaptureReceivedBaseline(session.Destination,manifest,appliedOutputs);}
             catch(IOException ex){OnlineDiagnostics.Failure("inventory.outputs.received",ex,"Registrar arquivos locais do receptor.");}
             catch(UnauthorizedAccessException ex){OnlineDiagnostics.Failure("inventory.outputs.received",ex,"Registrar arquivos locais do receptor.");}
@@ -183,6 +183,11 @@ internal sealed class GeneralProjectStore {
     internal static void BindReceivedVariants(GeneralModState state,InstalledSnapshotManifest manifest,string receipt,Dictionary<string,GeneralModEntry> receivedDefinitions=null,bool syncUpdatePreferences=false){
         var entries=state.List.Mods.ToDictionary(mod=>mod.Id,StringComparer.Ordinal);
         var manual=new HashSet<string>(manifest.ManualUpdateMods??Enumerable.Empty<string>(),StringComparer.Ordinal);
+        if(manifest.ProjectManualUpdateMods!=null){
+            var projectIds=new HashSet<string>(manifest.Project.Mods.Select(mod=>mod.Id),StringComparer.Ordinal);
+            state.ManualUpdateMods.RemoveAll(projectIds.Contains);
+            state.ManualUpdateMods.AddRange(manifest.ProjectManualUpdateMods.Where(entries.ContainsKey));
+        }
         foreach(var mod in manifest.List.Mods){
             GeneralModEntry entry;
             if(!entries.TryGetValue(mod.Id,out entry))continue;
@@ -200,6 +205,13 @@ internal sealed class GeneralProjectStore {
             }else if(syncUpdatePreferences)state.ManualUpdateMods.Remove(mod.Id);
             if(entry.DefaultVariant==mod.DefaultVariant)state.ChosenVariants.Remove(mod.Id);
             else state.ChosenVariants[mod.Id]=mod.DefaultVariant;
+        }
+        if(manifest.ModsOnly){
+            foreach(var mod in manifest.List.Mods){
+                string binding;
+                if(!entries.ContainsKey(mod.Id)||!state.SnapshotReceipts.TryGetValue(mod.Id+"/"+mod.DefaultVariant,out binding)||binding!=receipt)
+                    throw new IOException(GeneralStyle.T("Não foi possível registrar o mod recebido: ","Could not register the received mod: ")+mod.Name);
+            }
         }
         if(manifest.BodyChoice!=null)state.BodyChoice=manifest.BodyChoice;
     }

@@ -8,9 +8,13 @@ using System.Windows.Forms;
 
 internal sealed class P2PSyncExtra {
     internal string Name, GroupKey;
-    internal bool Proven, Managed;
+    internal bool Proven, Managed, ReviewOnly, Different, BackupAllowed;
     internal OwnedChange[] Files;
+    internal bool CanBackup { get { return !ReviewOnly&&(Proven||BackupAllowed); } }
     public override string ToString(){
+        if(Different)return Name+" · "+GeneralStyle.T("Conteúdo diferente no anfitrião","Different content on host");
+        if(ReviewOnly)return Name+" · "+GeneralStyle.T("Mantido no jogo","Kept in the game");
+        if(BackupAllowed)return Name+" · "+Files.Length+" "+GeneralStyle.T("arquivo(s)","file(s)");
         return Name+(Proven?"":" · "+GeneralStyle.T("Origem desconhecida — preservado","Unknown origin — preserved"))+" · "+(Files.Length==1&&Files[0].Before==null
             ?GeneralStyle.T("pasta vazia","empty folder")
             :Files.Length+" "+GeneralStyle.T("arquivo(s)","file(s)"));
@@ -256,7 +260,8 @@ public sealed partial class FixedInstaller {
             .SelectMany(mod=>mod.Variants).Select(variant=>variant.CyberpunkId).Where(id=>id!=null),StringComparer.Ordinal);
         if(available.Any(GeneralModLibrary.IsHystBody))
             unavailable.Remove(GeneralModLibrary.VanillaFeetId);
-        var protectedPaths=host.Files.Select(file=>file.Path).Concat(host.SyncGameInventory.Keys)
+        var protectedPaths=host.Files.Select(file=>file.Path).Concat(host.SyncGameInventory==null
+            ?Enumerable.Empty<string>():host.SyncGameInventory.Keys)
             .Concat(AssociatedExtras(FindExtraPaths(true),host.Files).Keys);
         return new HashSet<string>(protectedPaths.Concat(catalog.Packages.Where(mod=>mod.Immutable||unavailable.Contains(mod.Id))
             .SelectMany(NightCityDensity.KnownFiles).Select(file=>file.Path)),StringComparer.OrdinalIgnoreCase);
@@ -338,6 +343,45 @@ public sealed partial class FixedInstaller {
             .OrderByDescending(extra=>extra.Proven).ThenBy(extra=>extra.Name).ToArray();
     }
 
+    internal P2PSyncExtra[] PlanNightCoopExtras(InstalledSnapshotManifest host,Action checkpoint,string appData) {
+        var paths=NightCoopExtraPaths(host.Files);
+        var hashes=SnapshotVerification.Map(paths,(path,poll)=>SnapshotVerification.Hash(Safe.In(game,path),poll),checkpoint);
+        var keep=SyncProtectedPaths(host);
+        var ownership=SyncOwnership(appData);
+        var names=OwnershipNames();
+        var extras=new List<P2PSyncExtra>();
+        for(int index=0;index<paths.Length;index++){
+            string path=paths[index],hash=hashes[index],remoteHash=null;
+            if(host.NightCoopExtraHashes!=null)host.NightCoopExtraHashes.TryGetValue(SyncFolderId(path),out remoteHash);
+            if(hash==remoteHash)continue;
+            var matches=ownership[path].Where(anchor=>anchor.Hash==hash).ToArray();
+            string owner=UniqueOwner(matches);
+            bool managed=matches.Any(anchor=>anchor.LocalReceipt);
+            bool canBackup=CanBackUpNightCoopExtra(path,host,matches.Length>0)&&SyncCleanupPath(path,keep);
+            string name=ExtraFilePath(path)?ExtraName(path,owner,names):Path.GetFileNameWithoutExtension(path);
+            string group=owner??ModFolder(path)??name;
+            extras.Add(new P2PSyncExtra{Name=name,GroupKey=group,Managed=managed,Proven=matches.Length>0,
+                ReviewOnly=!canBackup,BackupAllowed=canBackup,Different=remoteHash!=null,
+                Files=new[]{new OwnedChange{Path=path,Before=hash}}});
+        }
+        return extras.GroupBy(extra=>new{extra.GroupKey,extra.CanBackup,extra.Managed,extra.Different})
+            .Select(group=>{
+                var first=group.First();
+                first.Files=group.SelectMany(extra=>extra.Files).ToArray();
+                return first;
+            }).OrderByDescending(extra=>extra.CanBackup).ThenBy(extra=>extra.Name).ToArray();
+    }
+
+    static bool CanBackUpNightCoopExtra(string path,InstalledSnapshotManifest host,bool proven){
+        if(host.NightCoopExtraHashes==null||!SyncModPath(path)||!IsNightCoopExtra(path)||
+            host.NightCoopExtraHashes.ContainsKey(SyncFolderId(path)))return false;
+        string extension=Path.GetExtension(path).ToLowerInvariant();
+        // Loose code/archive formats can be reviewed explicitly. Other files need both
+        // a matching receipt and a known code entry point.
+        return extension==".archive"||extension==".reds"||proven&&
+            (extension==".dll"||String.Equals(Path.GetFileName(path),"init.lua",StringComparison.OrdinalIgnoreCase));
+    }
+
     internal Dictionary<string,string> OwnershipNames() {
         return catalog.Packages.Concat(HistoricalReceipts.CleanupRecipes(catalog))
             .Where(mod=>!String.IsNullOrWhiteSpace(mod.Name)).GroupBy(mod=>mod.Id,StringComparer.Ordinal)
@@ -378,12 +422,14 @@ public sealed partial class FixedInstaller {
 
     internal void ApplySyncCleanup(List<OwnedChange> approved,InstalledSnapshotManifest host,IEnumerable<string> installedPaths,Action<string> report,string appData=null) {
         if(approved==null||approved.Count==0)return;
-        if(host.SyncGameInventory==null||approved.Count>ExtraResetLimit)throw new IOException("A comparação dos mods extras não está disponível.");
+        bool nightCoop=host.ModsOnly&&host.NightCoopExtraHashes!=null;
+        if((!nightCoop&&host.SyncGameInventory==null)||approved.Count>ExtraResetLimit)throw new IOException("A comparação dos mods extras não está disponível.");
         var keep=SyncProtectedPaths(host);
         keep.UnionWith(installedPaths);
         var ownership=SyncOwnership(appData);
         if(approved.Any(file=>file==null||file.Before==null||!SyncCleanupEntry(file.Path,file.Before)||
-            !ownership[file.Path].Any(anchor=>anchor.Hash==file.Before)||
+            (nightCoop?!CanBackUpNightCoopExtra(file.Path,host,ownership[file.Path].Any(anchor=>anchor.Hash==file.Before)):
+                !ownership[file.Path].Any(anchor=>anchor.Hash==file.Before))||
             !SyncCleanupPath(file.Path,keep))||
             approved.Select(file=>file.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=approved.Count)
             throw new IOException("A seleção contém arquivos protegidos ou sem vínculo comprovado. Compare os mods novamente.");
@@ -397,10 +443,10 @@ public sealed partial class FixedInstaller {
                 current.Add(new OwnedChange{Path=file.Path,Before=file.Before});
             }
             return current;
-        },report,sync:true,emptyShells:()=>approved.SelectMany(file=>SyncParentFolders(file.Path))
+        },report,sync:true,emptyShells:nightCoop?null:(Func<IEnumerable<OwnedChange>>)(()=>approved.SelectMany(file=>SyncParentFolders(file.Path))
             .Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(path=>path.Length)
             .Where(path=>!keep.Contains(path)&&!keep.Any(file=>InFolder(file,path))&&EmptyDirectory(Safe.In(game,path)))
-            .Select(path=>new OwnedChange{Path=path}));
+            .Select(path=>new OwnedChange{Path=path})));
     }
 
     internal string ApplyExtraReset(List<OwnedChange> approved,Action<string> report,string appData=null,IEnumerable<string> selected=null) {

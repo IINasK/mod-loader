@@ -15,7 +15,7 @@ public sealed partial class InstalledSnapshotInstaller {
     public sealed class Receipt {
         public string Id, Root, Status, PackageHash;
         public List<string> SkippedDestinations = new List<string>();
-        public bool Recoverable, ManualCapture;
+        public bool Recoverable, ManualCapture, SyncBackup, SyncBackupRestored;
         public InstalledSnapshotManifest Manifest;
         public List<string> ActiveOwners = new List<string>();
         public List<Change> Files = new List<Change>();
@@ -49,12 +49,20 @@ public sealed partial class InstalledSnapshotInstaller {
         records = Safe.In(this.appData, "Snapshots/" + Fingerprint(this.destination.ToUpperInvariant()));
     }
 
-    public string Install(string zipPath, string expectedHash, Action<string> report, int failAfter = -1, Func<ModVersionDifference,bool> chooseVersion = null, Action<string> transaction = null, Action checkpoint = null, Action<P2PInstallProgress> progress = null, bool allowReuse = false, Func<string[],bool> approveUserFolders = null,Func<int,bool?> chooseUpdates=null,bool requireExact=false,IEnumerable<OwnedChange> exactCleanup=null,InstalledSnapshotManifest exactPreview=null,bool receivingP2P=false,IEnumerable<InstalledSnapshotFile> approvedGeneratedConfigs=null) {
+    public string Install(string zipPath, string expectedHash, Action<string> report, int failAfter = -1, Func<ModVersionDifference,bool> chooseVersion = null, Action<string> transaction = null, Action checkpoint = null, Action<P2PInstallProgress> progress = null, bool allowReuse = false, Func<string[],bool> approveUserFolders = null,Func<int,bool?> chooseUpdates=null,bool requireExact=false,IEnumerable<OwnedChange> exactCleanup=null,InstalledSnapshotManifest exactPreview=null,bool receivingP2P=false,IEnumerable<InstalledSnapshotFile> approvedGeneratedConfigs=null,InstalledSnapshotManifest modsOnlyPreview=null,bool? syncBackup=null) {
         // The archive is leased throughout verification and copying; no archive is kept in the receipt store.
         zipPath = Path.GetFullPath(zipPath); Safe.NoLinks(zipPath);
         using (var source = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
             var manifest = InstalledSnapshot.Read(source, expectedHash, catalog);
-            if(receivingP2P&&manifest.TemplateId==GeneralProjectStore.CyberpunkTemplate&&(!requireExact||exactPreview==null))
+            if(receivingP2P&&manifest.ModsOnly!=(modsOnlyPreview!=null))
+                throw new IOException("O modo do pacote recebido difere da seleção inicial.");
+            bool requireAll=requireExact||modsOnlyPreview!=null;
+            if(modsOnlyPreview!=null){
+                if(!modsOnlyPreview.ModsOnly||requireExact||manifest.Files.Any(file=>file.Kind!="file"||file.Generated))
+                    throw new IOException("O envio simples aceita somente os arquivos dos mods selecionados.");
+                P2PService.VerifyExactContents(modsOnlyPreview,manifest);
+            }
+            if(receivingP2P&&manifest.RequiresMirror&&(!requireExact||exactPreview==null))
                 throw new IOException(GeneralStyle.T("O pacote pronto exige um novo convite com conferência de paridade.","The built-in pack needs a new invitation with parity verification."));
             if(exactPreview!=null)P2PService.VerifyExactContents(exactPreview,manifest);
             var approvedOutputs=ApprovedOutputs(manifest,approvedGeneratedConfigs,receivingP2P);
@@ -66,7 +74,7 @@ public sealed partial class InstalledSnapshotInstaller {
                 var pending=receipts.Where(r=>r.Status=="preparing"||r.Status=="installing").ToList();
                 if(pending.Count!=0){
                     if(pending.Count!=1||!pending[0].Recoverable||!(pending[0].PackageHash==null?SameManifest(pending[0].Manifest,manifest):pending[0].PackageHash==expectedHash))throw new IOException("Há outra instalação interrompida nesta pasta. Preserve os recibos e restaure a operação antes de continuar.");
-                    if(requireExact)RequireAllDestinations(pending[0].SkippedDestinations);
+                    if(requireAll)RequireAllDestinations(pending[0].SkippedDestinations);
                     if(manifest.Schema>=2)ValidateEnvironment(pending[0].Manifest);
                     if(transaction!=null)transaction(pending[0].Id);
                     if(pending[0].Manifest.Schema>=2)
@@ -76,7 +84,7 @@ public sealed partial class InstalledSnapshotInstaller {
                 var skippedDestinations=InstalledSnapshot.SkipMissingDestinations(manifest,catalog,destination,approveUserFolders);
                 if(manifest.Schema>=2){
                     skippedDestinations.AddRange(SkipIncompatibleMods(manifest,chooseVersion));
-                    if(requireExact)RequireAllDestinations(skippedDestinations);
+                    if(requireAll)RequireAllDestinations(skippedDestinations);
                     ValidateEnvironment(manifest);
                 }
                 var complete=receipts.FirstOrDefault(r=>r.Status=="installed"&&r.ActiveOwners.Count==WorkKeys(manifest).Count()&&
@@ -85,7 +93,7 @@ public sealed partial class InstalledSnapshotInstaller {
                         return (!approvedOutputs.TryGetValue(file.Path,out reviewed)||file.After==reviewed.Sha256)&&Matches(file);
                     }));
                 if(complete!=null){
-                    if(requireExact)RequireAllDestinations(complete.SkippedDestinations);
+                    if(requireAll)RequireAllDestinations(complete.SkippedDestinations);
                     var accepted=complete.Files.Where(f=>!f.AcceptedHostSetting&&approvedOutputs.ContainsKey(f.Path)).ToArray();
                     if(accepted.Length>0){
                         foreach(var file in accepted)file.AcceptedHostSetting=true;
@@ -94,8 +102,8 @@ public sealed partial class InstalledSnapshotInstaller {
                     CleanStage(Safe.In(destination,".mod-loader-snapshot-"+complete.Id));return complete.Id;
                 }
                 var skipBackup=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var approvals=ConfirmVersions(manifest,chooseVersion,receipts,skippedDestinations,chooseUpdates,skipBackup,requireExact,exactCleanup);
-                if(requireExact)RequireAllDestinations(skippedDestinations);
+                var approvals=ConfirmVersions(manifest,chooseVersion,receipts,skippedDestinations,chooseUpdates,skipBackup,requireAll,exactCleanup);
+                if(requireAll)RequireAllDestinations(skippedDestinations);
                 var groups=manifest.Files.GroupBy(f=>f.Path,StringComparer.OrdinalIgnoreCase).ToArray();
                 CheckDistinctTargets(groups.Select(group=>group.Key));
                 CheckSpace(manifest);
@@ -132,7 +140,7 @@ public sealed partial class InstalledSnapshotInstaller {
                             } else if(change.Expected!=null) {
                                 // Approved replacements retain a verified backup in addition to the transaction rollback file.
                                 change.Owned=true;
-                                if(skipBackup.Contains(change.Path))change.Before=null;
+                                if(syncBackup.HasValue||skipBackup.Contains(change.Path))change.Before=null;
                                 else Backup(Target(change.Path),BackupPath(receipt,change.Path),change.Expected);
                             }
                             prepared[index]=change;
@@ -143,6 +151,11 @@ public sealed partial class InstalledSnapshotInstaller {
                         });
                     receipt.Files.AddRange(prepared);
                     if(checkpoint!=null)checkpoint();
+                    if(syncBackup==true&&SyncReplacements(receipt).Any()){
+                        receipt.SyncBackup=true;
+                        Save(receipt);
+                        WriteSyncBackup(receipt,stage,checkpoint);
+                    }
                     receipt.Status = "installing";
                     // The durable plan precedes all writes. Resume/discard also check actual file hashes.
                     Save(receipt);
@@ -158,7 +171,12 @@ public sealed partial class InstalledSnapshotInstaller {
                         foreach (string directory in directories.AsEnumerable().Reverse()) TryCleanup(() => DeleteEmpty(directory));
                         throw;
                     }
-                } finally { if(!keepStage)CleanStage(stage); }
+                } finally {
+                    if(!keepStage&&receipt.Status!="preparing")CleanStage(stage);
+                    if(receipt.SyncBackup&&receipt.Status!="installed"&&receipt.Status!="preparing"&&!keepStage)
+                        DeleteTemporary(SyncBackupPath(receipt.Id));
+                    if(receipt.Status=="preparing"&&!receipt.SyncBackup)CleanStage(stage);
+                }
             }
         }
     }
@@ -334,6 +352,7 @@ public sealed partial class InstalledSnapshotInstaller {
                 Detail=GeneralStyle.T("A versão instalada tem arquivos extras que não estão no pacote. Remova a versão anterior pelo gerenciador para evitar misturar versões.",
                     "The installed version has extra files absent from the pack. Remove the previous version through the manager to avoid mixing versions.")
                     +"\r\n"+String.Join("\r\n",group.Distinct(StringComparer.OrdinalIgnoreCase).Take(6))};
+            if(manifest.ModsOnly)throw new IOException(mod.Name+": "+difference.Detail);
             if(difference.AllowSkip){if(difference.Skip(choose))skipped.Add(mod.Id);}
             else difference.Require(choose);
         }
@@ -344,7 +363,7 @@ public sealed partial class InstalledSnapshotInstaller {
             expected.Add(f.Path,hash);return true;
         }).ToList();
         var approvedUpdates=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if(chooseUpdates!=null&&manifest.Schema>=2&&changed.Count>0){
+        if(chooseUpdates!=null&&(manifest.Schema>=2||manifest.ModsOnly)&&changed.Count>0){
             var eligible=RecognizedVersionChanges(manifest,receipts,changed,expected,skipped,requireExact);
             if(eligible.Count>0){
                 bool? backup=chooseUpdates(eligible.Count);
@@ -503,6 +522,7 @@ public sealed partial class InstalledSnapshotInstaller {
             if(current!=file.Expected||!File.Exists(prepared)||new FileInfo(prepared).Length!=file.Size||Safe.Hash(prepared)!=file.After)
                 throw new IOException("Não foi possível retomar: arquivo alterado ou preparação ausente em "+file.Path+". Sua alteração foi preservada.");
         });
+        if(receipt.SyncBackup)WriteSyncBackup(receipt,stage,checkpoint);
         receipt.Status="installing";Save(receipt);
         ApplyPrepared(receipt,stage,true,report,checkpoint,progress,new List<string>(),null);
         receipt.Status="installed";Save(receipt);CleanStage(stage);
@@ -534,6 +554,10 @@ public sealed partial class InstalledSnapshotInstaller {
                 (f.Applied||HashOrNull(Target(f.Path))==f.After)).Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
             Rollback(receipt,written,stage);
             CleanStage(stage);
+            if(receipt.SyncBackup){
+                DeleteTemporary(SyncBackupPath(receipt.Id));
+                DeleteTemporary(SyncBackupPath(receipt.Id)+".part");
+            }
         }
         return null;
     }

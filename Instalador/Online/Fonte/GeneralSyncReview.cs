@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal sealed class GeneralSyncReviewDialog : GeneralDialog {
@@ -10,22 +11,24 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
         internal P2PSyncExtra Extra;
         public override string ToString(){return Extra.ToString();}
     }
-    readonly List<CheckedListBox> sections=new List<CheckedListBox>();
-    internal int[] SelectedExtras {get{return sections.SelectMany(list=>list.CheckedItems.Cast<Choice>())
-        .Where(row=>row.Extra.Proven).Select(row=>row.Index).OrderBy(index=>index).ToArray();}}
+    readonly List<ListBox> sections=new List<ListBox>();
+    internal int[] SelectedExtras {get{return sections.OfType<CheckedListBox>().SelectMany(list=>list.CheckedItems.Cast<Choice>())
+        .Where(row=>row.Extra.CanBackup).Select(row=>row.Index).OrderBy(index=>index).ToArray();}}
 
     internal GeneralSyncReviewDialog(P2PSyncComparison comparison)
-        : base(T("Mods extras neste PC", "Extra mods on this PC")) {
+        : base(comparison.NightCoop?T("Divergências no NightCoop","NightCoop differences"):T("Mods extras neste PC", "Extra mods on this PC")) {
         RequiresDecision = true;
         Name = "SyncExtraReview";
         ClientSize = new Size(800, 550);
+        bool nightCoop=comparison.NightCoop;
         var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill, Padding = new Padding(24, 6, 24, 20), ColumnCount = 1, RowCount = 4
+            Dock = DockStyle.Fill, Padding = new Padding(24, 6, 24, 20), ColumnCount = 1, RowCount = nightCoop?5:4
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        if(nightCoop)layout.RowStyles.Insert(2,new RowStyle(SizeType.Absolute,110));
         if (comparison.HostOutsideDifferences.Length > 0)
             layout.Controls.Add(new Label {
                 Text = String.Format(T("{0} diferenças fora do pacote", "{0} differences outside the pack"), comparison.HostOutsideDifferences.Length),
@@ -35,24 +38,42 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
         var commands = GeneralTableDialogLayout.Commands();
         var keep = GeneralStyle.Button(T("Manter todos", "Keep all"), () => Complete(DialogResult.No));
         keep.Name = "KeepAllSyncExtras";
-        var remove = GeneralStyle.Button(T("Remover selecionados", "Remove selected"), ConfirmRemoval, true);
+        var remove = GeneralStyle.Button(nightCoop?T("Guardar selecionados em backup","Back up selected"):
+            T("Remover selecionados", "Remove selected"), nightCoop?(Action)(()=>Complete(DialogResult.Yes)):ConfirmRemoval, true);
         remove.Name = "RemoveSelectedSyncExtras";
-        ((GeneralButton)remove).Destructive = true;
+        ((GeneralButton)remove).Destructive = !nightCoop;
         remove.Enabled = false;
         var choices=comparison.Extras.Select((extra,index)=>new Choice{Extra=extra,Index=index}).ToArray();
-        layout.Controls.Add(BuildSection(T("Desinstalar mods do Mod Loader","Uninstall Mod Loader mods"),
-            choices.Where(row=>row.Extra.Managed).ToArray(),remove,true),0,0);
-        layout.Controls.Add(BuildSection(T("Remover mods e pastas externos","Remove external mods and folders"),
-            choices.Where(row=>!row.Extra.Managed).ToArray(),remove,false),0,1);
+        layout.Controls.Add(BuildSection(nightCoop?T("Disponíveis para backup","Available to back up"):
+            T("Desinstalar mods do Mod Loader","Uninstall Mod Loader mods"),
+            choices.Where(row=>nightCoop?row.Extra.CanBackup:row.Extra.Managed).ToArray(),remove,true,nightCoop),0,0);
+        layout.Controls.Add(BuildSection(nightCoop?T("Divergências que serão mantidas","Differences that will stay"):
+            T("Remover mods e pastas externos","Remove external mods and folders"),
+            choices.Where(row=>nightCoop?!row.Extra.CanBackup:!row.Extra.Managed).ToArray(),remove,false,nightCoop),0,1);
+        if(nightCoop){
+            var detail=new TextBox{Name="SyncExtraPaths",ReadOnly=true,Multiline=true,BorderStyle=BorderStyle.None,
+                ScrollBars=ScrollBars.Vertical,Dock=DockStyle.Fill,AccessibleName=T("Arquivos do item","Files in this item"),
+                Text=T("Selecione um item para ver seus arquivos.","Select an item to see its files.")};
+            var surface=new GeneralSurface{Dock=DockStyle.Fill,Padding=new Padding(10),Margin=Padding.Empty};
+            surface.Controls.Add(detail);
+            layout.Controls.Add(new Label{AutoSize=true,Margin=new Padding(0,8,0,8),
+                Text=T("Os itens marcados saem da pasta do jogo. Use Desfazer última operação para restaurá-los.",
+                       "Checked items move out of the game folder. Use Undo last operation to restore them.")},0,3);
+            foreach(var list in sections)list.SelectedIndexChanged+=(s,e)=>{
+                var row=list.SelectedItem as Choice;
+                if(row!=null)detail.Text=String.Join(Environment.NewLine,row.Extra.Files.Select(file=>file.Path));
+            };
+            layout.Controls.Add(surface,0,2);
+        }
         commands.Controls.Add(remove);
         commands.Controls.Add(keep);
-        layout.Controls.Add(commands, 0, 3);
+        layout.Controls.Add(commands, 0, nightCoop?4:3);
         Content.Controls.Add(layout);
         GeneralStyle.Apply(this, GeneralStyle.Dark);
         foreach(var list in sections)list.BorderStyle=BorderStyle.None;
     }
 
-    Control BuildSection(string title,Choice[] rows,Button remove,bool managed){
+    Control BuildSection(string title,Choice[] rows,Button remove,bool managed,bool nightCoop){
         var section=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Margin=new Padding(0,0,0,8)};
         section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         section.RowStyles.Add(new RowStyle(SizeType.Percent,100));
@@ -60,6 +81,14 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
         section.Controls.Add(new Label{Text=title,AutoSize=true,Font=GeneralStyle.Font(11,true)},0,0);
         var surface=new GeneralSurface{Dock=DockStyle.Fill,Padding=new Padding(10),Margin=Padding.Empty};
         section.Controls.Add(surface,0,1);
+        if(nightCoop&&!managed){
+            var readOnly=new ListBox{Name="SyncExternalFiles",Dock=DockStyle.Fill,IntegralHeight=false,AccessibleName=title};
+            sections.Add(readOnly);
+            readOnly.Items.AddRange(rows.Cast<object>().ToArray());
+            if(rows.Length==0)surface.Controls.Add(new Label{Text=T("Nenhum item","No items"),Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
+            else surface.Controls.Add(new GeneralScrollView(readOnly));
+            return section;
+        }
         var list=new CheckedListBox{ Name=managed?"SyncExtraMods":"SyncExternalFiles",Dock=DockStyle.Fill,
             CheckOnClick=true,IntegralHeight=false,AccessibleName=title};
         sections.Add(list);
@@ -67,24 +96,25 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
         if(rows.Length==0)surface.Controls.Add(new Label{Text=T("Nenhum item","No items"),Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleCenter});
         else surface.Controls.Add(new GeneralScrollView(list));
         Button all=null;
-        int selectable=rows.Count(row=>row.Extra.Proven);
+        int selectable=rows.Count(row=>row.Extra.CanBackup);
         if(managed&&selectable>0){
-            all=GeneralStyle.Button(T("Selecionar mods ML","Select Mod Loader mods"),()=>{
+            all=GeneralStyle.Button(nightCoop?T("Selecionar todos","Select all"):T("Selecionar mods ML","Select Mod Loader mods"),()=>{
                 bool check=list.CheckedItems.Count<selectable;
-                for(int i=0;i<rows.Length;i++)if(rows[i].Extra.Proven)list.SetItemChecked(i,check);
+                for(int i=0;i<rows.Length;i++)if(rows[i].Extra.CanBackup)list.SetItemChecked(i,check);
             });
             all.Name="SelectAllSyncExtras";
             section.Controls.Add(all,0,2);
-        }else if(!managed&&rows.Length>0){
+        }else if(!nightCoop&&!managed&&rows.Length>0){
             section.Controls.Add(new Label{Text=T("Marque cada item conferido. Itens de origem desconhecida ficam protegidos.",
                 "Check verified items individually. Items of unknown origin are protected."),AutoSize=true},0,2);
         }
         list.ItemCheck+=(s,e)=>{
-            if(!rows[e.Index].Extra.Proven){e.NewValue=CheckState.Unchecked;return;}
+            if(!rows[e.Index].Extra.CanBackup){e.NewValue=CheckState.Unchecked;return;}
             int delta=(e.NewValue==CheckState.Checked?1:0)-(e.CurrentValue==CheckState.Checked?1:0);
             remove.Enabled=SelectedExtras.Length+delta>0;
             if(all!=null)all.Text=list.CheckedItems.Count+delta==selectable
-                ?T("Desmarcar mods ML","Clear Mod Loader mods"):T("Selecionar mods ML","Select Mod Loader mods");
+                ?(nightCoop?T("Desmarcar todos","Clear all"):T("Desmarcar mods ML","Clear Mod Loader mods"))
+                :(nightCoop?T("Selecionar todos","Select all"):T("Selecionar mods ML","Select Mod Loader mods"));
         };
         return section;
     }
@@ -122,9 +152,58 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
     static string T(string pt, string en) { return GeneralStyle.T(pt, en); }
 }
 
+internal sealed class GeneralP2PBackupDialog : GeneralDialog {
+    readonly GeneralPicker backups=new GeneralPicker{Dock=DockStyle.Fill,Name="P2PBackups"};
+    GeneralP2PBackupDialog(string[] labels):base(T("Restaurar backup P2P","Restore P2P backup")){
+        ClientSize=new Size(620,235);
+        var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=3,Padding=new Padding(24,8,24,20)};
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        backups.Items.AddRange(labels.Cast<object>().ToArray());backups.SelectedIndex=0;
+        layout.Controls.Add(backups,0,0);
+        layout.Controls.Add(new Label{Dock=DockStyle.Fill,Text=T("Escolha a sincronização que você quer restaurar.",
+            "Choose the sync you want to restore.")},0,1);
+        var actions=GeneralTableDialogLayout.Commands();
+        var cancel=GeneralStyle.Button(T("Cancelar","Cancel"),()=>Complete(DialogResult.Cancel));
+        var restore=GeneralStyle.Button(T("Continuar","Continue"),()=>Complete(DialogResult.OK),true);
+        actions.Controls.Add(cancel);actions.Controls.Add(restore);
+        layout.Controls.Add(actions,0,2);Content.Controls.Add(layout);
+        CancelButton=cancel;
+        GeneralStyle.Apply(this,GeneralStyle.Dark);
+    }
+
+    internal static async Task<string> Choose(Control owner,IEnumerable<InstalledSnapshotInstaller> installers){
+        var choices=await Task.Run(()=>installers.SelectMany(installer=>installer.SyncBackups()
+            .Select(backup=>new{Installer=installer,Id=backup.Item1,Name=backup.Item2,Date=backup.Item3}))
+            .GroupBy(item=>item.Id,StringComparer.Ordinal).Select(group=>group.First())
+            .OrderByDescending(item=>item.Date).ToArray());
+        if(owner.IsDisposed)return null;
+        if(choices.Length==0){
+            GeneralDialog.Message(owner,T("Nenhum backup P2P disponível.","No P2P backup available."),T("Restaurar backup P2P","Restore P2P backup"));
+            return null;
+        }
+        using(var dialog=new GeneralP2PBackupDialog(choices.Select(item=>item.Name+" · "+item.Date.ToString("g")).ToArray())){
+            if(dialog.ShowDialog(owner)!=DialogResult.OK)return null;
+            var selected=choices[dialog.backups.SelectedIndex];
+            return await Restore(owner,selected.Installer,selected.Id)?selected.Id:null;
+        }
+    }
+
+    internal static async Task<bool> Restore(Control owner,InstalledSnapshotInstaller installer,string id){
+        if(GeneralDialog.Message(owner,T("Os arquivos substituídos nessa transferência voltarão à versão anterior. Os arquivos instalados do zero serão mantidos.",
+            "Replaced files in this transfer will return to their previous version. Newly installed files will be kept."),
+            T("Restaurar arquivos anteriores","Restore previous files"),MessageBoxButtons.OKCancel)!=DialogResult.OK)return false;
+        await Task.Run(()=>installer.RestoreSyncBackup(id));
+        return true;
+    }
+
+    static string T(string pt,string en){return GeneralStyle.T(pt,en);}
+}
+
 internal sealed class GeneralSyncDifferencesDialog : GeneralDialog {
     internal GeneralSyncDifferencesDialog(IReadOnlyList<P2PSyncDifference> differences,bool inventory=false,
-        bool showSource=false)
+        bool showSource=false,Action<string> openLocation=null)
         : base(showSource?T("Detalhes","Details"):
             inventory?T("Arquivos no jogo fora da lista","Game files outside the list"):T("Diferenças fora do pacote", "Differences outside the pack")) {
         ClientSize = new Size(810, 475);
@@ -133,6 +212,7 @@ internal sealed class GeneralSyncDifferencesDialog : GeneralDialog {
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var commands = GeneralTableDialogLayout.Commands();
         if (differences == null || differences.Count == 0)
             layout.Controls.Add(new Label {
                 Text = T("Esta transferência guardou só a contagem. Compare os mods novamente para ver os arquivos.",
@@ -180,8 +260,18 @@ internal sealed class GeneralSyncDifferencesDialog : GeneralDialog {
                 grid.Rows[row].Cells[2].ToolTipText = difference.Path;
             }
             layout.Controls.Add(new GeneralScrollView(grid), 0, 0);
+            if(openLocation!=null){
+                Action open=()=>{
+                    var difference=grid.CurrentRow==null?null:grid.CurrentRow.Tag as P2PSyncDifference;
+                    if(difference!=null&&difference.Kind!="missing")openLocation(difference.Path);
+                };
+                var location=GeneralStyle.Button(T("Abrir local","Open location"),open);
+                grid.SelectionChanged+=(s,e)=>location.Enabled=grid.CurrentRow!=null&&
+                    grid.CurrentRow.Tag is P2PSyncDifference&&((P2PSyncDifference)grid.CurrentRow.Tag).Kind!="missing";
+                grid.CellDoubleClick+=(s,e)=>{if(e.RowIndex>=0)open();};
+                commands.Controls.Add(location);
+            }
         }
-        var commands = GeneralTableDialogLayout.Commands();
         var close = GeneralStyle.Button(T("Fechar", "Close"), () => Complete(DialogResult.OK), true);
         commands.Controls.Add(close);
         layout.Controls.Add(commands, 0, 1);

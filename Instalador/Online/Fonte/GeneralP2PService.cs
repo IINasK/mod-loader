@@ -8,13 +8,13 @@ using System.Threading;
 using System.Threading.Tasks;
 
 internal sealed class P2PReceiveOptions {
-    public bool Exact, UpdateKnown, BackupUpdates, ReplaceConflicts;
+    public bool Exact, UpdateKnown, BackupUpdates, ReplaceConflicts, UseHostVersions;
     public string[] UserFolders = new string[0];
 
-    internal bool? UpdateBackup() { return Exact || UpdateKnown ? (bool?)BackupUpdates : null; }
+    internal bool? UpdateBackup() { return UseHostVersions || Exact || UpdateKnown ? (bool?)BackupUpdates : null; }
     internal bool Replace(ModVersionDifference difference) {
-        if ((Exact || ReplaceConflicts) && difference.CanReplace) return true;
-        if (Exact) throw new IOException(difference.Name + ": " + difference.Detail);
+        if ((UseHostVersions || Exact || ReplaceConflicts) && difference.CanReplace) return true;
+        if (UseHostVersions || Exact) throw new IOException(difference.Name + ": " + difference.Detail);
         difference.SkipSelected = difference.AllowSkip;
         return false;
     }
@@ -25,6 +25,7 @@ internal sealed class P2PReceiveOptions {
 
 internal sealed class P2PSession {
     public bool? SendVerifiedOnly;
+    public bool ModsOnly, AutoSyncOnClean;
     public P2PReceiveOptions ReceiveOptions;
     public string Id, Name, Hash, Peer, Mode, Destination, ReceiptId, Error, Stage, RelayDevice;
     public bool Lifecycle, Held, ReceiptClosed, ExportAllPresets, CompareBeforePack;
@@ -58,6 +59,7 @@ internal sealed class P2PSession {
     [System.Web.Script.Serialization.ScriptIgnore] public volatile bool NexusReviewing;
     public bool Sender, Paused, AutoInstall, Completed, ListImported, HistoryDismissed;
     public bool TransportReleased, InstallArtifactsCleaned, CleanupPending;
+    public bool SyncBackupAvailable, SyncBackupRestored;
     public string CleanupError;
     [System.Web.Script.Serialization.ScriptIgnore] public DateTime NextCleanupUtc;
     public override string ToString(){return GeneralStyle.T(Sender?"Enviando · ":"Recebendo · ",Sender?"Sending · ":"Receiving · ")+Name;}
@@ -100,6 +102,11 @@ internal sealed partial class P2PService : IDisposable {
         if(Interlocked.Exchange(ref session.ChoiceNotified,1)==0)Notify();
     }
     internal string ApplicationData {get{return installedData;}}
+    internal void MarkSyncBackupRestored(string receiptId){
+        var matches=SnapshotSessions().Where(session=>session.ReceiptId==receiptId&&session.SyncBackupAvailable).ToArray();
+        foreach(var session in matches){session.SyncBackupAvailable=false;session.SyncBackupRestored=true;}
+        if(matches.Length>0)Save();
+    }
     internal void SaveGeneratedConfigChoice(){Save();}
     internal bool Installing {get{return installedSessions.Any(s=>s.Stage!=null&&!s.Completed&&String.IsNullOrEmpty(s.Error));}}
     internal bool HasActiveTransfers {get{
@@ -287,7 +294,13 @@ internal sealed partial class P2PService : IDisposable {
     void ProcessInstalledLocked(P2PSession s){
         if(s.Sender&&s.Discarded){CleanCanceledSend(s);return;}
         if(s.Lifecycle&&s.Sender){ProcessOutgoing(s);return;}
-        if(!s.Sender&&s.Completed&&s.Stage==null)PublishProject(s);
+        if(!s.Sender&&s.Completed&&s.Stage==null){
+            PublishProject(s);
+            if(s.ModsOnly&&s.Phase!="installed"){
+                if(!s.ListImported)return;
+                SetPhase(s,"installed");
+            }
+        }
         if(s.Lifecycle&&(s.Completed||s.Discarded)){if(s.Stage==null)FinishIncoming(s);return;}
         if(!s.Sender&&s.CompareBeforePack&&s.Phase==null&&s.PayloadHash==null&&s.AutoInstall&&
             !s.Paused&&!s.Held&&!s.RecoveryPending&&s.Error==null&&HasSyncChoice(s)&&DateTime.UtcNow>=s.NextChoiceScanUtc&&
@@ -322,7 +335,10 @@ internal sealed partial class P2PService : IDisposable {
         }
         if(!s.AutoInstall||installedCatalog==null||installedData==null||s.Stage!=null)return;
         if(s.CompareBeforePack&&!HasSyncChoice(s)){
-            if(HasSyncPreview(s))NotifyChoice(s);
+            if(HasSyncPreview(s)&&s.SyncMode==0){
+                if(s.AutoSyncOnClean)StartCleanSync(s);
+                else NotifyChoice(s);
+            }
             return;
         }
         if(s.Deferred&&!ResolveDeferred(s))return;
@@ -377,7 +393,7 @@ internal sealed partial class P2PService : IDisposable {
         }
         return invite.Encode();
     }
-    internal P2PSession Accept(string code,string destination=null,bool autoInstall=false,P2PReceiveOptions options=null){
+    internal P2PSession Accept(string code,string destination=null,bool autoInstall=false,P2PReceiveOptions options=null,bool autoSyncOnClean=false){
         var invite=P2PInvite.Decode(code);if(invite.Kind!="offer")throw new IOException("Cole o convite de quem está enviando o pacote.");
         if(!Engine.Running||invite.Device==Engine.Device)throw new IOException("Use o convite do outro computador.");
         var existing=SnapshotSessions().FirstOrDefault(s=>s.Id==invite.Folder);
@@ -404,6 +420,7 @@ internal sealed partial class P2PService : IDisposable {
             throw new IOException("Escolha a pasta do Cyberpunk 2077 que contém bin\\x64\\Cyberpunk2077.exe.");
         if(invite.Mode=="installed-zip"&&autoInstall){if(String.IsNullOrWhiteSpace(destination)||!Directory.Exists(destination))throw new IOException("Escolha a pasta de instalação antes de receber.");Safe.NoLinks(destination);}
         var session=new P2PSession{ReceiveOptions=options,Id=invite.Folder,Name=invite.Name,Hash=invite.ManifestHash,Peer=invite.Device,Mode=invite.Mode,Size=invite.Size,Deferred=invite.Deferred,Automatic=invite.Automatic,Lifecycle=invite.Schema>=2,CompareBeforePack=invite.Schema==3,Destination=destination,AutoInstall=autoInstall,RelayDevice=invite.RelayDevice};
+        session.AutoSyncOnClean=autoSyncOnClean&&session.AutoInstall&&session.CompareBeforePack;
         string folder=Folder(session);Directory.CreateDirectory(folder);
         // Receive the pinned manifest first. Other remote files are ignored until its allow-list is validated.
         File.WriteAllText(Safe.In(folder,".stignore"),invite.Mode=="installed-zip"?(invite.Deferred?DeferredIgnores(session):"!pack.zip\n*\n"):"!pack.json\n*\n",new UTF8Encoding(false));
