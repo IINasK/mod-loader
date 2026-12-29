@@ -90,6 +90,28 @@ static class OnlineExtraCleanupTests {
         Directory.CreateDirectory(Safe.In(game,"r6/scripts/empty-generic/nested"));
         Put(game,changed,"changed at runtime");
         Func<P2PSyncExtra[]> scan=()=>engine.PlanSyncExtras(host,appData:data);
+        var nightly=new InstalledSnapshotManifest{ModsOnly=true,NightCoopExtraHashes=new Dictionary<string,string>()};
+        var unknownInventory=engine.PlanNightCoopExtras(new InstalledSnapshotManifest{ModsOnly=true},null,data);
+        check(unknownInventory.Length==1&&unknownInventory[0].Unverified&&!unknownInventory[0].CanBackup,
+            "Inventário ausente exige revisão.");
+        var beforeLock=engine.PlanNightCoopExtras(nightly,null,data).Single(extra=>extra.Files.Any(file=>file.Path==known));
+        using(File.Open(Safe.In(game,known),FileMode.Open,FileAccess.Read,FileShare.None)){
+            check(beforeLock.CanBackup&&engine.ApplySyncCleanup(beforeLock.Files.ToList(),nightly,new string[0],_=>{},data)==0,
+                "O arquivo bloqueado após a confirmação não foi movido nem contado como backup.");
+            var bothLocked=new InstalledSnapshotManifest{ModsOnly=true,NightCoopExtraHashes=engine.ReadNightCoopExtraHashes(nightly.Files,()=>{})};
+            check(engine.PlanNightCoopExtras(bothLocked,null,data).Any(extra=>extra.Unverified&&extra.Files.Any(file=>file.Path==known)),
+                "O mesmo arquivo bloqueado nos dois lados continua inconclusivo.");
+            var locked=scan().Single(extra=>extra.Files.Any(file=>file.Path==known));
+            check(locked.Unverified&&!locked.CanBackup&&!locked.Proven&&engine.ReadSyncInventory(host.Files,appData:data)==null,
+                "Um arquivo do catálogo bloqueado impede a limpeza por inventário incompleto sem revelar um caminho não comprovado.");
+            var loose=engine.PlanNightCoopExtras(nightly,null,data).Single(extra=>extra.Files.Any(file=>file.Path==known));
+            check(loose.Unverified&&!loose.CanBackup&&!loose.Proven&&loose.Files.Single().Before==null,
+                "Um archive local ilegível não é aprovado mesmo sem o caminho no anfitrião.");
+            bool cancelled=false;
+            try{FixedInstaller.ReadExtraHash(Safe.In(game,known),()=>{throw new OperationCanceledException();});}
+            catch(OperationCanceledException){cancelled=true;}
+            check(cancelled,"A leitura opcional continua respeitando cancelamento.");
+        }
         var review=scan();
         var proven=review.Where(extra=>extra.Proven).SelectMany(extra=>extra.Files).ToArray();
         check(review.Any(extra=>extra.Proven&&new HashSet<string>(extra.Files.Select(file=>file.Path)).SetEquals(new[]{dll,script})),

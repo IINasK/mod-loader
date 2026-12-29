@@ -311,7 +311,8 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         foreach(var session in sessions){
             if(session.Discarded||session.HistoryDismissed||session.Mode!="installed-zip")continue;
             if(session.Sender&&session.Peer==null&&session.Recipients.Length==0)continue;
-            if(session.Completed&&!cards.ContainsKey(session)&&(session.Sender?session!=latestSent:session.ListImported&&!session.SyncBackupAvailable))continue;
+            if(session.Completed&&!cards.ContainsKey(session)&&(session.Sender?session!=latestSent:
+                session.ListImported&&!session.SyncBackupAvailable&&!session.HasSyncDifferences))continue;
             TransferCard card;
             if(!cards.TryGetValue(session,out card)){
                 card=new TransferCard(this,session);
@@ -876,7 +877,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
                 !session.Held&&!session.RecoveryPending&&!session.Paused&&!view.RemotePaused&&
                 (!awaiting||session.SyncMode!=0||!preview&&(view.Accepted||view.HostDecision==P2PService.HostApproved));
 
-            bool syncDifferences=session.SyncLocalExtrasKept>0||session.SyncHostFilesDifferent>0;
+            bool syncDifferences=session.HasSyncDifferences;
             int omitted=(session.SkippedModNames??new string[0]).Length;
             bool incomplete=session.ModsOnly&&(omitted>0||session.ReceiverSkippedCount>0);
             bool ready=!incomplete&&!session.Sender&&session.Completed&&session.ListImported&&session.ProjectError==null&&(session.ModsOnly||session.ModsOutsidePack==0)&&!syncDifferences&&!session.SyncBackupRestored;
@@ -1123,7 +1124,7 @@ internal sealed partial class GeneralModWindow {
         try{
             PrepareP2P();
             if(sharingHome==null)await GeneralProjectHome.RecoverSharing(this,p2p);
-            if(!p2p.SnapshotSessions().Any(s=>!s.Completed&&(!s.Discarded||s.Sender)||Directory.Exists(p2p.Folder(s))))return;
+            if(!p2p.NeedsSharingConnection())return;
             await Task.Run(()=>p2p.Start(_=>{}));
         }
         catch(Exception ex){OnlineDiagnostics.Failure("general.p2p.resume.failed",ex,"Retomar o compartilhamento P2P.");}

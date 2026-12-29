@@ -22,10 +22,13 @@ public sealed partial class InstalledSnapshotInstaller {
         public InstalledSnapshotManifest Manifest;
         public List<string> ActiveOwners = new List<string>();
         public List<Change> Files = new List<Change>();
+        public List<Change> Retired = new List<Change>();
+        public Dictionary<string,string> RetirementProofs = new Dictionary<string,string>();
     }
     public sealed class Change {
         public string Path, Before, After, OriginalReceipt;
         public string Expected;
+        public string RetiredOwner;
         public long Size;
         public bool Owned, Applied, Reverted, AcceptedHostSetting;
     }
@@ -93,7 +96,9 @@ public sealed partial class InstalledSnapshotInstaller {
                     return Resume(pending[0],report,checkpoint,progress);
                 }
                 var skippedDestinations=InstalledSnapshot.SkipMissingDestinations(manifest,catalog,destination,approveUserFolders);
-                var unavailable=isolateMods?ExcludeUnavailable(manifest,receipts,checkpoint):new string[0];
+                var retired=new List<Change>();
+                var proofs=new Dictionary<string,string>();
+                var unavailable=isolateMods?ExcludeUnavailable(manifest,receipts,checkpoint,modsOnlyPreview,retired,proofs,chooseUpdates!=null):new string[0];
                 if(isolateMods){
                     RequireAllDestinations(skippedDestinations);
                     ValidateEnvironment(manifest);
@@ -102,7 +107,7 @@ public sealed partial class InstalledSnapshotInstaller {
                     if(requireAll)RequireAllDestinations(skippedDestinations);
                     ValidateEnvironment(manifest);
                 }
-                var complete=receipts.FirstOrDefault(r=>r.Status=="installed"&&r.ActiveOwners.Count==WorkKeys(manifest).Count()&&
+                var complete=receipts.FirstOrDefault(r=>retired.Count==0&&r.Status=="installed"&&r.ActiveOwners.Count==WorkKeys(manifest).Count()&&
                     (r.LocalUnavailable??new string[0]).SequenceEqual(unavailable)&&
                     SameManifest(r.Manifest,manifest)&&r.Files.All(file=>{
                         InstalledSnapshotFile reviewed;
@@ -129,18 +134,18 @@ public sealed partial class InstalledSnapshotInstaller {
                         return decision;
                     };
                 }
-                var approvals=ConfirmVersions(manifest,chooseVersion,receipts,skippedDestinations,chooseUpdates,skipBackup,requireAll,exactCleanup);
+                var approvals=ConfirmVersions(manifest,chooseVersion,receipts,skippedDestinations,chooseUpdates,skipBackup,requireAll,exactCleanup,retired);
                 if(requireAll)RequireAllDestinations(skippedDestinations);
                 var groups=manifest.Files.GroupBy(f=>f.Path,StringComparer.OrdinalIgnoreCase).ToArray();
-                CheckDistinctTargets(groups.Select(group=>group.Key));
-                CheckSpace(manifest,syncBackup!=false);
+                CheckDistinctTargets(groups.Select(group=>group.Key).Concat(retired.Select(file=>file.Path)));
+                CheckSpace(manifest,syncBackup!=false,retired);
                 var ownership = receipts.Where(r => r.Status == "installed" && r.ActiveOwners.Count > 0)
                     .SelectMany(r => r.Files.Where(f => !f.Reverted && f.Applied && f.Owned).Select(f => new { Receipt = r, File = f }))
                     .ToLookup(x => x.File.Path, StringComparer.OrdinalIgnoreCase);
                 var receipt = new Receipt {
                     Id = Guid.NewGuid().ToString("N"), Root = destination, Status = "preparing", Manifest = manifest, Recoverable=true,
                     ActiveOwners = WorkKeys(manifest).ToList(), PackageHash=manifest.Schema>=2||unavailable.Length>0?expectedHash:null,
-                    SkippedDestinations=skippedDestinations, LocalUnavailable=unavailable
+                    SkippedDestinations=skippedDestinations, LocalUnavailable=unavailable, Retired=retired, RetirementProofs=proofs
                 };
                 string stage = Safe.In(destination, ".mod-loader-snapshot-" + receipt.Id);
                 var directories = new List<string>();
@@ -183,18 +188,27 @@ public sealed partial class InstalledSnapshotInstaller {
                             }
                         });
                     receipt.Files.AddRange(prepared);
+                    foreach(var file in retired){
+                        if(checkpoint!=null)checkpoint();
+                        Backup(Target(file.Path),Safe.In(stage,Fingerprint(file.Path)+".pending"),file.Expected);
+                    }
                     if(checkpoint!=null)checkpoint();
                     if(syncBackup==true&&SyncReplacements(receipt).Any()){
                         receipt.SyncBackup=true;
                         receipt.ManagedSyncBackup=true;
                         receipt.ReplacedSyncBackups=receipts.Where(r=>r.Status=="installed"&&r.ManagedSyncBackup&&r.SyncBackup&&
                             File.Exists(SyncBackupPath(r.Id))).Select(r=>r.Id).ToArray();
+                    }
+                    if(SyncReplacements(receipt).Any()){
                         Save(receipt);
-                        WriteSyncBackup(receipt,stage,checkpoint);
+                        keepStage=true;
+                        PromoteRollbackCopies(receipt,stage);
+                        if(receipt.SyncBackup)WriteSyncBackup(receipt,stage,checkpoint);
                     }
                     receipt.Status = "installing";
                     // The durable plan precedes all writes. Resume/discard also check actual file hashes.
                     Save(receipt);
+                    keepStage=false;
                     try {
                         ApplyPrepared(receipt,stage,false,report,checkpoint,progress,directories,writtenPaths,failAfter);
                         receipt.Status = "installed"; Save(receipt);
@@ -217,7 +231,7 @@ public sealed partial class InstalledSnapshotInstaller {
                     if(!keepStage&&receipt.Status!="preparing")CleanStage(stage);
                     if(receipt.SyncBackup&&receipt.Status!="installed"&&receipt.Status!="preparing"&&!keepStage)
                         DeleteTemporary(SyncBackupPath(receipt.Id));
-                    if(receipt.Status=="preparing"&&!receipt.SyncBackup)CleanStage(stage);
+                    if(receipt.Status=="preparing"&&!keepStage)CleanStage(stage);
                     if(receipt.Status=="installed")TryCleanup(()=>RetireSyncBackups(receipt));
                 }
             }
@@ -296,7 +310,7 @@ public sealed partial class InstalledSnapshotInstaller {
             File.WriteAllBytes(prepared,content);
             after=InstalledSnapshot.Hash(content);
         }
-        if(before!=null&&before!=after)Backup(target,Safe.In(stage,Fingerprint(group.Key)+".rollback"),before);
+        if(before!=null&&before!=after)Backup(target,Safe.In(stage,Fingerprint(group.Key)+".pending"),before);
         long size=file.Kind=="file"?file.Size:new FileInfo(prepared).Length;
         return new Change { Path=group.Key, Before=before, Expected=before, After=after, Size=size, AcceptedHostSetting=replaceGenerated, Owned=before==null&&!file.Generated };
     }
@@ -306,6 +320,25 @@ public sealed partial class InstalledSnapshotInstaller {
         int written=0,processed=0,total=receipt.Files.Count;
         var state=new object();
         Closed(receipt.Manifest.Game);
+        if(receipt.Retired.Count>0){
+            // Generic games already hold this lease. Cyberpunk also needs the
+            // generic installer lock while retiring an archive installation.
+            using(receipt.Manifest.Game=="cyberpunk2077"?AcquireLock("generic"):null){
+                RecheckRetirements(receipt);
+                foreach(var file in receipt.Retired){
+                    if(checkpoint!=null)checkpoint();
+                    string target=Target(file.Path);
+                    if(!resume||Directory.Exists(target)||File.Exists(target)){
+                        Closed(receipt.Manifest.Game);
+                        DeleteChecked(target,file.Expected);
+                        if(writtenPaths!=null)writtenPaths.Add(file.Path);
+                        Report(report,GeneralStyle.T("Removido da versão anterior: ","Removed from the previous version: ")+file.Path);
+                    }
+                    file.Applied=true;
+                    file.Reverted=false;
+                }
+            }
+        }
         if(progress!=null)progress(new P2PInstallProgress(true,0,total,null));
         RunFileWorkers<object>(total,failAfter>=0,checkpoint,() => null,(ignored,index) => {
             var change=receipt.Files[index];
@@ -328,6 +361,8 @@ public sealed partial class InstalledSnapshotInstaller {
                 if(progress!=null)progress(new P2PInstallProgress(true,++processed,total,change.Path));
             }
         });
+        foreach(var file in receipt.Retired)
+            if(File.Exists(Target(file.Path))||Directory.Exists(Target(file.Path)))throw Conflict(file.Path);
     }
 
     static void RunFileWorkers<T>(int count,bool serial,Action checkpoint,Func<T> open,Action<T,int> action) where T:class {
@@ -368,7 +403,8 @@ public sealed partial class InstalledSnapshotInstaller {
 
     // Only filter local conflicts before staging. A bad archive, unsafe path or
     // failure after staging must still abort the transaction.
-    string[] ExcludeUnavailable(InstalledSnapshotManifest manifest,List<Receipt> receipts,Action checkpoint){
+    string[] ExcludeUnavailable(InstalledSnapshotManifest manifest,List<Receipt> receipts,Action checkpoint,
+        InstalledSnapshotManifest preview,List<Change> retired,Dictionary<string,string> proofs,bool canApprove){
         var blocked=new HashSet<string>(StringComparer.Ordinal);
         if(manifest.Game=="cyberpunk2077"){
             foreach(var mod in manifest.List.Mods){
@@ -402,13 +438,132 @@ public sealed partial class InstalledSnapshotInstaller {
         }
         var obsolete=ObsoleteFiles(manifest,receipts,false,null);
         blocked.UnionWith(obsolete.Select(group=>group.Key));
+        var conflicts=PlanGenericRetirements(manifest,preview,blocked,retired,proofs,canApprove,checkpoint);
         if(blocked.Count==0)return new string[0];
         var excluded=InstalledSnapshot.SkipMods(manifest,catalog,blocked,true);
+        retired.RemoveAll(file=>blocked.Contains(file.RetiredOwner.Split('/')[0]));
+        foreach(var key in proofs.Keys.Where(owner=>blocked.Contains(owner.Split('/')[0])).ToArray())proofs.Remove(key);
         if(manifest.List.Mods.Count==0)
             throw new IOException(GeneralStyle.T("Nenhum mod pode ser instalado. Verifique os arquivos locais. ","No mod can be installed. Check local files. ")+
-                String.Join(", ",obsolete.SelectMany(group=>group).Take(3)));
+                String.Join(", ",obsolete.SelectMany(group=>group).Concat(conflicts).Take(3)));
         InstalledSnapshot.Validate(manifest,catalog);
         return excluded.ToArray();
+    }
+
+    // Only an installed payload can be retired. Never infer ownership from
+    // folder contents, filenames, the sender's package or a version number.
+    static bool RetirablePayload(string path){
+        return !String.IsNullOrEmpty(path)&&!GeneralInstallRoutes.External(path)&&
+            InventoryLinkStore.CanManageAttachment(path)&&FixedInstaller.IsNightCoopExtra(path);
+    }
+
+    List<GeneralUpdateOwnershipContext> LocalUpdateContexts(GeneralModState state){
+        var contexts=new List<GeneralUpdateOwnershipContext>{new GeneralUpdateOwnershipContext{
+            Data=appData,State=state,Proof=GeneralUpdateOwnership.ReceiptFingerprint(new{state.Destination,state.List})}};
+        string parent=Path.GetDirectoryName(appData);
+        string store=String.Equals(Path.GetFileName(parent),"Projetos",StringComparison.OrdinalIgnoreCase)?
+            Path.GetDirectoryName(parent):appData;
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase){appData};
+        GeneralModWindow.ReadRegisteredUpdateContexts(destination,GeneralModWindow.RegisteredStores(store,!fixture),seen,
+            context=>contexts.Add(context??new GeneralUpdateOwnershipContext()));
+        return contexts;
+    }
+
+    List<string> PlanGenericRetirements(InstalledSnapshotManifest manifest,InstalledSnapshotManifest preview,
+        HashSet<string> blocked,List<Change> retired,Dictionary<string,string> proofs,bool canApprove,Action checkpoint){
+        var conflicts=new List<string>();
+        var engine=new GeneralModInstaller(destination,Safe.In(appData,"Instalacoes"));
+        var local=new Lazy<GeneralModState>(()=>new GeneralModLibrary(Safe.In(appData,"lista.json")).LoadForInspection(true));
+        var contexts=new Lazy<List<GeneralUpdateOwnershipContext>>(()=>LocalUpdateContexts(local.Value));
+        // NightCoop's review owns both decisions: keep the extra in place, or
+        // move it into the separate, undoable backup after installation.
+        var reviewed=new Lazy<HashSet<string>>(()=>new HashSet<string>(
+            new FixedInstaller(catalog,destination,fixture).NightCoopExtraPaths(preview.Files,checkpoint),
+            StringComparer.OrdinalIgnoreCase));
+        var incoming=manifest.Files.ToDictionary(file=>file.Path,StringComparer.OrdinalIgnoreCase);
+        foreach(var mod in manifest.List.Mods.Where(item=>!blocked.Contains(item.Id))){
+            var next=mod.Variants.Single();
+            if(next.CyberpunkId!=null)continue;
+            if(checkpoint!=null)checkpoint();
+            try{
+                var previous=local.Value==null?null:local.Value.List.Mods.FirstOrDefault(item=>item.Id==mod.Id);
+                var old=previous==null?null:previous.Variants.FirstOrDefault(option=>option.Id==next.Id);
+                if(old==null||old.Sources.Count!=1||old.CyberpunkId!=null)continue;
+                string key=P2PPack.Slot(previous,old,0),owner=InstalledSnapshot.Owner(mod,next);
+                var record=engine.ReadPackageRecord(key);
+                if(record==null)continue;
+                var extras=record.Files.Where(file=>!incoming.ContainsKey(file.Path)&&RetirablePayload(file.Path)&&
+                    (File.Exists(Target(file.Path))||Directory.Exists(Target(file.Path)))).ToArray();
+                if(extras.Length>0&&manifest.Game=="cyberpunk2077"&&preview.NightCoopExtraHashes!=null)
+                    extras=extras.Where(file=>!reviewed.Value.Contains(file.Path)).ToArray();
+                if(extras.Length==0)continue;
+                var overlap=record.Files.Where(file=>incoming.ContainsKey(file.Path)).ToArray();
+                bool allowed=canApprove&&(manifest.Game!="cyberpunk2077"||preview.NightCoopExtraHashes!=null)&&
+                    record.Key==key&&FixedData.HashValid(record.SourceSha256)&&
+                    RecognizedVersionChange(old,next,true)&&GeneralInstallRoutes.Same(old.InstallRoutes,next.InstallRoutes)&&
+                    GeneralInstallRoutes.Same(record.InstallRoutes,old.InstallRoutes)&&
+                    overlap.Any(file=>RetirablePayload(file.Path))&&overlap.All(file=>incoming[file.Path].Owners.SequenceEqual(new[]{owner}))&&
+                    extras.Length<=InstalledSnapshot.MaxFiles-retired.Count&&extras.All(file=>file.Owned&&file.Before==null&&
+                        file.Size<=InstalledSnapshot.MaxFileBytes&&!IsImmutable(file.Path)&&
+                        (manifest.Game!="cyberpunk2077"||LocalModPackage.Allowed(file.Path))&&
+                        (preview.NightCoopExtraHashes==null||!preview.NightCoopExtraHashes.ContainsKey(FixedInstaller.SyncFolderId(file.Path)))&&
+                        (File.GetAttributes(Target(file.Path))&(FileAttributes.Directory|FileAttributes.ReadOnly))==0);
+                if(allowed){
+                    var proof=GeneralUpdateOwnership.Resolve(destination,contexts.Value[0],previous,old,catalog,contexts.Value,fixture);
+                    allowed=proof.CanUpdate&&!proof.ForeignAuthority&&proof.SharedProjects.Count==0&&
+                        proof.RelatedReceipts.Count==1&&proof.Baseline.Key==key&&
+                        GeneralUpdateOwnership.ReceiptFingerprint(proof.Baseline)==GeneralUpdateOwnership.ReceiptFingerprint(record);
+                    if(allowed)proofs.Add(owner,proof.RelatedReceipts[0].Fingerprint);
+                }
+                if(!allowed){blocked.Add(mod.Id);conflicts.Add(extras[0].Path);continue;}
+                retired.AddRange(extras.Select(file=>new Change{Path=file.Path,Expected=file.Sha256,Size=file.Size,RetiredOwner=owner}));
+            }catch(IOException){blocked.Add(mod.Id);conflicts.Add(mod.Name);}
+             catch(UnauthorizedAccessException){blocked.Add(mod.Id);conflicts.Add(mod.Name);}
+             catch(ArgumentException){blocked.Add(mod.Id);conflicts.Add(mod.Name);}
+             catch(InvalidOperationException){blocked.Add(mod.Id);conflicts.Add(mod.Name);}
+        }
+        return conflicts;
+    }
+
+    // The durable journal can outlive a process. An unchanged file hash alone
+    // is insufficient if the old receipt changed or another owner appeared.
+    void RecheckRetirements(Receipt receipt){
+        var local=new GeneralModLibrary(Safe.In(appData,"lista.json")).LoadForInspection(true);
+        var paths=receipt.Retired.ToDictionary(file=>file.Path,StringComparer.OrdinalIgnoreCase);
+        var error=new IOException(GeneralStyle.T("Os registros da versão anterior mudaram. A remoção foi interrompida.",
+            "The previous version's records changed. Removal stopped."));
+        if(local==null||String.IsNullOrWhiteSpace(local.Destination)||
+            !String.Equals(Path.GetFullPath(local.Destination).TrimEnd('\\'),destination,StringComparison.OrdinalIgnoreCase))throw error;
+        var verified=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var context in LocalUpdateContexts(local)){
+            if(context.State==null||String.IsNullOrEmpty(context.Proof))throw error;
+            var generic=new GeneralModInstaller(destination,Safe.In(context.Data,"Instalacoes"));
+            if(generic.RecoveryPending)throw error;
+            foreach(var record in generic.ReadUpdateOwnershipRecords()){
+                var affected=record.Files.Where(file=>paths.ContainsKey(file.Path)).ToArray();
+                if(affected.Length==0)continue;
+                string owner=paths[affected[0].Path].RetiredOwner;
+                string[] ids=owner.Split('/');
+                var mod=local.List.Mods.FirstOrDefault(item=>item.Id==ids[0]);
+                var variant=mod==null?null:mod.Variants.FirstOrDefault(option=>option.Id==ids[1]);
+                if(context.Data!=appData||variant==null||variant.Sources.Count!=1||record.Key!=P2PPack.Slot(mod,variant,0)||
+                    generic.UpgradeReceiptFingerprint(record.Key)!=receipt.RetirementProofs[owner]||
+                    affected.Any(file=>!verified.Add(file.Path)||paths[file.Path].RetiredOwner!=owner||
+                        !file.Owned||file.Before!=null||file.Sha256!=paths[file.Path].Expected))throw error;
+            }
+            var snapshots=new InstalledSnapshotInstaller(destination,context.Data,catalog,fixture);
+            if(snapshots.AllReceipts(true).Any(other=>other.Id!=receipt.Id&&
+                (other.Status=="preparing"||other.Status=="installing"||other.Status=="installed"&&
+                    other.Manifest.Files.Any(file=>paths.ContainsKey(file.Path)&&file.Owners.Any(other.ActiveOwners.Contains)))))throw error;
+        }
+        if(verified.Count!=paths.Count)throw error;
+        if(receipt.Manifest.Game=="cyberpunk2077"){
+            var native=new FixedInstaller(catalog,destination,fixture);
+            if(paths.Keys.Any(path=>!LocalModPackage.Allowed(path))||
+                native.NightCoopExtraPaths(receipt.Manifest.Files,null).Any(paths.ContainsKey)||
+                native.ReadUpdateOwnershipNativeReceipts().Any(record=>record.Files.Any(file=>
+                    file.Applied&&!file.Reverted&&paths.ContainsKey(file.Path))))throw error;
+        }
     }
 
     ILookup<string,string> ObsoleteFiles(InstalledSnapshotManifest manifest,List<Receipt> receipts,bool requireExact,IEnumerable<OwnedChange> exactCleanup){
@@ -425,7 +580,7 @@ public sealed partial class InstalledSnapshotInstaller {
     }
 
     Dictionary<string,string> ConfirmVersions(InstalledSnapshotManifest manifest,Func<ModVersionDifference,bool> choose,
-        List<Receipt> receipts,List<string> skippedMods,Func<int,bool?> chooseUpdates,HashSet<string> skipBackup,bool requireExact,IEnumerable<OwnedChange> exactCleanup){
+        List<Receipt> receipts,List<string> skippedMods,Func<int,bool?> chooseUpdates,HashSet<string> skipBackup,bool requireExact,IEnumerable<OwnedChange> exactCleanup,List<Change> retired){
         var obsolete=ObsoleteFiles(manifest,receipts,requireExact,exactCleanup);
         var stock = manifest.List.Mods.SelectMany(mod => mod.Variants)
             .FirstOrDefault(variant => variant.CyberpunkId == EquipmentExOptions.ModId && variant.CyberpunkVariant == EquipmentExOptions.StockId);
@@ -456,11 +611,13 @@ public sealed partial class InstalledSnapshotInstaller {
             expected.Add(f.Path,hash);return true;
         }).ToList();
         var approvedUpdates=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if(chooseUpdates!=null&&(manifest.Schema>=2||manifest.ModsOnly)&&changed.Count>0){
-            var eligible=RecognizedVersionChanges(manifest,receipts,changed,expected,skipped,requireExact);
-            if(eligible.Count>0){
-                bool? backup=chooseUpdates(eligible.Count);
-                if(!backup.HasValue)skipped.UnionWith(eligible);
+        if(chooseUpdates!=null&&(manifest.Schema>=2||manifest.ModsOnly)&&(changed.Count>0||retired.Count>0)){
+            var eligible=RecognizedVersionChanges(manifest,receipts,changed,expected,skipped,requireExact,retired);
+            var updates=new HashSet<string>(eligible,StringComparer.Ordinal);
+            updates.UnionWith(retired.Select(file=>file.RetiredOwner.Split('/')[0]));
+            if(updates.Count>0){
+                bool? backup=chooseUpdates(updates.Count);
+                if(!backup.HasValue)skipped.UnionWith(updates);
                 else foreach(var file in changed.Where(file=>file.Owners.All(owner=>eligible.Contains(owner.Split('/')[0])))){
                     approvedUpdates.Add(file.Path);
                     if(!backup.Value)skipBackup.Add(file.Path);
@@ -482,8 +639,9 @@ public sealed partial class InstalledSnapshotInstaller {
     }
 
     HashSet<string> RecognizedVersionChanges(InstalledSnapshotManifest incoming,List<Receipt> receipts,
-        List<InstalledSnapshotFile> changed,Dictionary<string,string> hashes,HashSet<string> skipped,bool allowDowngrade){
+        List<InstalledSnapshotFile> changed,Dictionary<string,string> hashes,HashSet<string> skipped,bool allowDowngrade,List<Change> retired){
         var incomingPaths=new HashSet<string>(incoming.Files.Select(file=>file.Path),StringComparer.OrdinalIgnoreCase);
+        incomingPaths.UnionWith(retired.Select(file=>file.Path));
         var conflicts=changed.SelectMany(file=>file.Owners.Select(owner=>new{Id=owner.Split('/')[0],File=file}))
             .ToLookup(entry=>entry.Id,entry=>entry.File,StringComparer.Ordinal);
         var installed=receipts.Where(receipt=>receipt.Status=="installed").SelectMany(receipt=>receipt.Manifest.List.Mods
@@ -603,10 +761,27 @@ public sealed partial class InstalledSnapshotInstaller {
             }
         },checkpoint).ToList();
     }
+    // Until the journal is durable no game files have changed. Only then
+    // promote the staged originals into recovery material, one atomic rename
+    // at a time. A crash mid-promotion can safely resume from either name.
+    static void PromoteRollbackCopies(Receipt receipt,string stage){
+        foreach(var file in SyncReplacements(receipt)){
+            string name=Fingerprint(file.Path);
+            string rollback=Safe.In(stage,name+".rollback");
+            if(!File.Exists(rollback))File.Move(Safe.In(stage,name+".pending"),rollback);
+        }
+    }
     string Resume(Receipt receipt,Action<string> report,Action checkpoint,Action<P2PInstallProgress> progress){
         if(receipt.Files.Count!=receipt.Manifest.Files.Select(f=>f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count())throw new IOException("Preparação interrompida incompleta. Preserve o pacote e o recibo.");
         string stage=Safe.In(destination,".mod-loader-snapshot-"+receipt.Id);Safe.NoLinks(stage);
-        CheckDistinctTargets(receipt.Files.Select(file=>file.Path));
+        CheckDistinctTargets(receipt.Files.Concat(receipt.Retired).Select(file=>file.Path));
+        if(receipt.Status=="preparing")PromoteRollbackCopies(receipt,stage);
+        foreach(var file in SyncReplacements(receipt))
+            if(HashOrNull(Safe.In(stage,Fingerprint(file.Path)+".rollback"))!=file.Expected)throw Conflict(file.Path);
+        foreach(var file in receipt.Retired){
+            string current=HashOrNull(Target(file.Path));
+            if(Directory.Exists(Target(file.Path))||current!=null&&current!=file.Expected)throw Conflict(file.Path);
+        }
         RunFileWorkers<object>(receipt.Files.Count,false,checkpoint,() => null,(ignored,index) => {
             var file=receipt.Files[index];
             string current=HashOrNull(Target(file.Path));
@@ -650,14 +825,20 @@ public sealed partial class InstalledSnapshotInstaller {
             if(receipt==null)return null;
         }
         if(receipt.Status=="installed")return receipt.Id;
-        if(receipt.Status!="preparing"&&receipt.Status!="installing")return null;
+        if(receipt.Status!="preparing"&&receipt.Status!="installing"&&receipt.Status!="rolledback")return null;
         using(AcquireLock(receipt.Manifest.Game)){
-            Closed(receipt.Manifest.Game);
+            receipt=Read(receipt.Id);
+            if(receipt==null)throw new IOException("Recibo de recuperação ausente.");
+            if(receipt.Status=="installed")return receipt.Id;
             string stage=Safe.In(destination,".mod-loader-snapshot-"+receipt.Id);
-            var written=new HashSet<string>(receipt.Files.Where(f=>f.Expected!=f.After&&
-                (f.Applied||HashOrNull(Target(f.Path))==f.After)).Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
-            Rollback(receipt,written,stage);
-            CleanStage(stage);
+            if(receipt.Status!="rolledback"){
+                if(receipt.Status!="preparing"&&receipt.Status!="installing")throw new IOException("Estado de recuperação alterado.");
+                Closed(receipt.Manifest.Game);
+                var written=new HashSet<string>(receipt.Files.Concat(receipt.Retired).Where(f=>receipt.Status=="installing"&&f.Expected!=f.After&&
+                    (f.Applied||HashOrNull(Target(f.Path))==f.After)).Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
+                Rollback(receipt,written,stage);
+            }
+            DeleteStageFiles(stage);
             if(receipt.SyncBackup){
                 DeleteTemporary(SyncBackupPath(receipt.Id));
                 DeleteTemporary(SyncBackupPath(receipt.Id)+".part");
@@ -902,8 +1083,8 @@ public sealed partial class InstalledSnapshotInstaller {
         }
     }
 
-    void CheckSpace(InstalledSnapshotManifest manifest,bool retainBackup) {
-        long staged = 0, copies = 0, backups = 0;
+    void CheckSpace(InstalledSnapshotManifest manifest,bool retainBackup,List<Change> retired) {
+        long staged = retired.Sum(file=>file.Size), copies = 0, backups = staged;
         foreach (var group in manifest.Files.GroupBy(f => f.Path, StringComparer.OrdinalIgnoreCase)) {
             var file = group.First();
             if(file.ReuseLocal)continue;
@@ -1030,6 +1211,16 @@ public sealed partial class InstalledSnapshotInstaller {
             if (payload.Kind == "file" && (payload.Sha256 != file.After || payload.Size != file.Size)) throw new IOException("Arquivo do recibo não corresponde ao snapshot.");
         }
         if (receipt.Status == "installed" && paths.Count != manifestPaths.Count) throw new IOException("Recibo de snapshot incompleto.");
+        if(receipt.Retired==null||receipt.Retired.Count>InstalledSnapshot.MaxFiles||receipt.RetirementProofs==null||
+            receipt.RetirementProofs.Count>keys.Count)throw new IOException("Registro de remoção inválido.");
+        foreach(var file in receipt.Retired){
+            if(!receipt.Manifest.ModsOnly||file==null||!keys.Contains(file.RetiredOwner)||!paths.Add(file.Path)||
+                !receipt.RetirementProofs.ContainsKey(file.RetiredOwner)||!FixedData.HashValid(receipt.RetirementProofs[file.RetiredOwner])||
+                !FixedData.HashValid(file.Expected)||file.After!=null||file.Before!=null||file.Size<0||
+                file.Size>InstalledSnapshot.MaxFileBytes||!RetirablePayload(file.Path))
+                throw new IOException("Registro de remoção inválido.");
+            Target(file.Path);
+        }
         return receipt;
     }
     IEnumerable<Receipt> AllReceipts(bool inspection=false,bool skipUnreadable=false) {
@@ -1049,7 +1240,7 @@ public sealed partial class InstalledSnapshotInstaller {
     bool Matches(Change file) { string path = Target(file.Path); return File.Exists(path) && new FileInfo(path).Length == file.Size && Safe.Hash(path) == file.After; }
     void Rollback(Receipt receipt, HashSet<string> written, string stage) {
         int preserved = 0;
-        foreach (var file in receipt.Files.AsEnumerable().Reverse()) {
+        foreach (var file in receipt.Retired.Concat(receipt.Files).Reverse()) {
             if (!written.Contains(file.Path)) continue;
             try {
                 string target = Target(file.Path);
@@ -1126,14 +1317,15 @@ public sealed partial class InstalledSnapshotInstaller {
     static void TryCleanup(Action action) { try { action(); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     static void DeleteEmpty(string path) { Safe.NoLinks(path); if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path); }
     static void CleanStage(string stage) {
-        TryCleanup(() => {
-            Safe.NoLinks(stage);
-            if (!Directory.Exists(stage)) return;
-            foreach (string file in Directory.GetFiles(stage)) {
-                if(!Regex.IsMatch(Path.GetFileName(file),@"\A(?:replace|(?:replace-)?[a-f0-9]{32}(?:\.rollback)?)\z"))continue;
-                DeleteTemporary(file);
-            }
-            DeleteEmpty(stage);
-        });
+        TryCleanup(()=>DeleteStageFiles(stage));
+    }
+    static void DeleteStageFiles(string stage){
+        Safe.NoLinks(stage);
+        if (!Directory.Exists(stage)) return;
+        foreach (string file in Directory.GetFiles(stage)) {
+            if(!Regex.IsMatch(Path.GetFileName(file),@"\A(?:replace|(?:replace-)?[a-f0-9]{32}(?:\.(?:pending|rollback))?)\z"))continue;
+            DeleteTemporary(file);
+        }
+        DeleteEmpty(stage);
     }
 }

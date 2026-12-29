@@ -41,6 +41,9 @@ internal sealed class P2PSession {
     public string Id, Name, Hash, Peer, Mode, Destination, ReceiptId, Error, Stage, RelayDevice;
     public bool Lifecycle, Held, ReceiptClosed, ExportAllPresets, CompareBeforePack;
     public volatile bool Discarded;
+    internal bool AwaitingCancelReceipt {get{return Sender&&Discarded&&CompareBeforePack&&Recipients.Any(peer=>!peer.ReceiptClosed);}}
+    [System.Web.Script.Serialization.ScriptIgnore] internal volatile bool HostStopped;
+    [System.Web.Script.Serialization.ScriptIgnore] internal string DecisionDevice;
     public string Phase, TransactionId, ProjectError, ExportPreset;
     public string CreatedUtc, ConnectedUtc, DisconnectedUtc;
     [System.Web.Script.Serialization.ScriptIgnore] public string LastPublishedNoticePhase;
@@ -54,6 +57,7 @@ internal sealed class P2PSession {
     public string[] ReceivedGeneratedConfigs;
     public List<OwnedChange> SyncCleanup;
     public int SyncLocalExtrasKept, SyncHostFilesDifferent;
+    internal bool HasSyncDifferences {get{return SyncLocalExtrasKept>0||SyncHostFilesDifferent>0;}}
     [System.Web.Script.Serialization.ScriptIgnore] public volatile P2PInstallProgress InstallProgress;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile P2PSyncProgress SyncProgress;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile int SyncMode;
@@ -207,6 +211,12 @@ internal sealed partial class P2PService : IDisposable {
         installedSessions=Sessions.Where(s=>s.Mode=="installed-zip").ToArray();
     }
     internal P2PSession[] SnapshotSessions(){lock(Sessions)return Sessions.ToArray();}
+    internal bool NeedsSharingConnection(){
+        return NeedsDiagnosticConnection()||SnapshotSessions().Any(s=>
+            !s.Completed&&(!s.Discarded||s.Sender)||Directory.Exists(Folder(s))||s.CleanupPending||
+            s.Lifecycle&&(s.Sender?s.Recipients.Any(peer=>!peer.ReceiptClosed):!s.ReceiptClosed)||
+            !s.Sender&&s.Completed&&!s.ListImported);
+    }
     volatile bool pendingStateWrite;
     void Save(){
         lock(Sessions){
@@ -222,7 +232,7 @@ internal sealed partial class P2PService : IDisposable {
         lock(Sessions){
             if(Sessions.Count<100)return true;
             int index=Sessions.FindIndex(s=>s.Mode=="installed-zip"&&s.TransportReleased&&!s.CleanupPending&&
-                !s.SyncBackupAvailable&&s.Stage==null&&(s.Discarded||s.Completed&&s.HistoryDismissed)&&
+                !s.SyncBackupAvailable&&s.Stage==null&&(s.Discarded&&!s.Sender||s.Completed&&(s.HistoryDismissed||!s.HasSyncDifferences))&&
                 (s.Sender||s.Discarded||s.ListImported&&s.InstallArtifactsCleaned)&&
                 (!s.Lifecycle||(s.Sender?s.Recipients.All(p=>p.ReceiptClosed):s.ReceiptClosed)));
             if(index<0)return false;
@@ -237,8 +247,8 @@ internal sealed partial class P2PService : IDisposable {
             session.HistoryDismissed=true;
             try{Save();}
             catch{session.HistoryDismissed=false;throw;}
-            ForgetSyncDifferences(session);
         }
+        TryCleanupCompletedTransfer(session);
     }
     internal void CancelSend(P2PSession session){
         lock(session){
@@ -250,10 +260,27 @@ internal sealed partial class P2PService : IDisposable {
     }
     void CleanCanceledSend(P2PSession session){
         lock(startGate){
+            // Keep only the signed control channels while the receiver is offline.
+            // Losing connectivity alone is never evidence of cancellation.
+            if(session.AwaitingCancelReceipt){
+                foreach(var peer in session.Recipients.Where(p=>!p.ReceiptClosed&&!Terminal(p.Phase))){
+                    var notice=ReadNotice(session,peer);
+                    if(notice!=null&&Terminal(notice.Phase)){
+                        peer.Phase=notice.Phase;
+                        Save();
+                    }else PublishHostDecision(session,peer.Device,HostCanceled);
+                }
+            }
             if(session.Stage!=null){Engine.RemoveFolder(session.Id);return;}
             TryCleanupCompletedTransfer(session);
             if(!session.TransportReleased||session.CleanupPending)return;
-            foreach(var recipient in session.Recipients)CloseReceipt(session,recipient.Device);
+            if(session.AwaitingCancelReceipt){
+                if(!AllRecipientsFinished(session))return;
+                FinishOutgoingReceipts(session);
+                if(session.AwaitingCancelReceipt)return;
+            }else foreach(var recipient in session.Recipients)CloseReceipt(session,recipient.Device);
+            // ReceiptClosed may already have been persisted before a restart.
+            CloseHostDecision(session);
             ForgetSession(session);
         }
     }
@@ -349,6 +376,12 @@ internal sealed partial class P2PService : IDisposable {
             }
         }
         if(s.Lifecycle&&(s.Completed||s.Discarded)){if(s.Stage==null)FinishIncoming(s);return;}
+        if(!s.Sender&&s.CompareBeforePack&&s.DecisionDevice!=s.Peer)ReceiveHostDecision(s);
+        if(!s.Sender&&s.CompareBeforePack&&(s.HostStopped||HasCancelNotice(s,Engine.Device))){
+            s.HostStopped=true;
+            if(s.Stage==null)DiscardIncoming(s);
+            return;
+        }
         if(!s.Sender&&s.CompareBeforePack&&s.Phase==null&&s.PayloadHash==null&&s.AutoInstall&&
             !s.Paused&&!s.Held&&!s.RecoveryPending&&s.Error==null&&HasSyncChoice(s)&&DateTime.UtcNow>=s.NextChoiceScanUtc&&
             !HostAcknowledgedChoice(ReadHostDecision(s,Engine.Device))){
@@ -396,10 +429,10 @@ internal sealed partial class P2PService : IDisposable {
     void CleanupTransport(P2PSession s,bool retry=true){
         lock(startGate){
         Engine.RemoveFolder(s.Id);
-        CloseHostDecision(s);
         if(s.Mode=="installed-zip"){
             ValidateCleanupTarget(s);
             ReleaseInstalledPayload(Folder(s));
+            if(!s.AwaitingCancelReceipt)CloseHostDecision(s);
             return;
         }
         if(!retry){P2PPack.DeleteSnapshot(Folder(s),0);return;}

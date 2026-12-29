@@ -20,17 +20,23 @@ internal sealed partial class P2PService {
             bool discard=session.Discarded&&!session.Completed;
             if(disposed||session.Mode!="installed-zip"||(!session.Completed&&!discard)||session.Stage!=null||
                 session.NextCleanupUtc>DateTime.UtcNow)return;
+            bool clearDifferences=(discard||session.HistoryDismissed)&&!session.Sender&&session.CompareBeforePack;
             if(!discard&&!session.Sender&&session.ModsOnly&&session.Phase!="installed")return;
             if(!discard&&session.Sender&&session.Lifecycle&&
                 (session.Recipients.Length==0||session.Recipients.Any(peer=>!Terminal(peer.Phase))))return;
-            if(!discard&&!session.Sender&&(installedCatalog==null||installedData==null||session.ReceiptId==null))return;
+            bool ready=session.Sender||installedCatalog!=null&&installedData!=null&&session.ReceiptId!=null;
+            if(!discard&&!ready&&!clearDifferences)return;
             bool mayRelease=discard||session.Lifecycle||session.Sender||session.TransportReleased;
-            bool transport=mayRelease&&(NeedsPayloadCleanup(Folder(session),session.TransportReleased)||discard&&!session.TransportReleased);
-            bool installation=!discard&&!session.Sender&&!session.InstallArtifactsCleaned;
-            if(!transport&&!installation&&!session.CleanupPending)return;
+            bool transport=(discard||ready)&&mayRelease&&(NeedsPayloadCleanup(Folder(session),session.TransportReleased)||discard&&!session.TransportReleased);
+            bool installation=ready&&!session.Sender&&!session.InstallArtifactsCleaned&&
+                (!discard||session.ReceiptId==session.TransactionId);
+            if(!transport&&!installation&&!session.CleanupPending&&(!clearDifferences||!File.Exists(SyncDifferencesPath(session))))return;
             FileStream offlineLease=null;
             try {
-                if(!Engine.Running) {
+                // The private report is outside Syncthing. A second window can
+                // dismiss it without owning the transport's exclusive lease.
+                if(clearDifferences&&!transport)ForgetSyncDifferences(session);
+                if(!Engine.Running&&(transport||installation)) {
                     string home=Safe.In(Root,"syncthing");Safe.NoLinks(home);Directory.CreateDirectory(home);
                     // The same lease is held by the helper owner for its entire life.
                     // Never remove a shared folder while another app instance owns it.
@@ -47,11 +53,12 @@ internal sealed partial class P2PService {
                     ValidateCleanupTarget(session);
                     if(Engine.Running)CleanupTransport(session,false);
                     else {
-                        if(discard)CloseHostDecision(session);
                         ReleaseInstalledPayload(Folder(session));
+                        if(!session.AwaitingCancelReceipt)CloseHostDecision(session);
                     }
                     session.TransportReleased=true;
                 }
+                if(clearDifferences&&transport)ForgetSyncDifferences(session);
                 if(installation) {
                     if(!installer.CleanupCompletedArtifacts(session.ReceiptId))
                         throw new IOException("A instalação ainda não tem um recibo concluído para liberar seus temporários.");

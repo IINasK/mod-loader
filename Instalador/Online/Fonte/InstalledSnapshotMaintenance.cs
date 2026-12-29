@@ -7,7 +7,7 @@ using System.Linq;
 public sealed partial class InstalledSnapshotInstaller {
     string SyncBackupPath(string id){return Safe.In(records,"p2p-backups/"+id+".zip");}
     static IEnumerable<Change> SyncReplacements(Receipt receipt){
-        return receipt.Files.Where(file=>file.Expected!=null&&file.Expected!=file.After);
+        return receipt.Files.Where(file=>file.Expected!=null&&file.Expected!=file.After).Concat(receipt.Retired);
     }
 
     // The list is captured before writing the new package. Retrying cleanup
@@ -29,7 +29,8 @@ public sealed partial class InstalledSnapshotInstaller {
         var active=new HashSet<string>(receipt.ActiveOwners,StringComparer.Ordinal);
         var paths=new HashSet<string>(receipt.Manifest.Files.Where(f=>f.Owners.Any(active.Contains))
             .Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
-        return SyncReplacements(receipt).Where(f=>!f.Reverted&&paths.Contains(f.Path));
+        return SyncReplacements(receipt).Where(f=>!f.Reverted&&
+            (f.RetiredOwner==null?paths.Contains(f.Path):active.Contains(f.RetiredOwner)));
     }
 
     void WriteSyncBackup(Receipt receipt,string stage,Action checkpoint){
@@ -89,7 +90,7 @@ public sealed partial class InstalledSnapshotInstaller {
                     if(zip.Entries.Count!=SyncReplacements(receipt).Count())throw new IOException("O backup não corresponde ao recibo da sincronização.");
                     foreach(var file in changes){
                         string target=Target(file.Path),hash=HashOrNull(target);
-                        if(hash!=file.After&&hash!=file.Expected)
+                        if(Directory.Exists(target)||hash!=file.After&&hash!=file.Expected)
                             throw new IOException("O arquivo mudou depois da sincronização: "+file.Path);
                         var entry=zip.GetEntry(file.Path);
                         if(entry==null||entry.Length>InstalledSnapshot.MaxFileBytes)throw new IOException("Arquivo ausente ou inválido no backup: "+file.Path);
@@ -99,7 +100,7 @@ public sealed partial class InstalledSnapshotInstaller {
                         using(var output=new FileStream(prepared,FileMode.CreateNew,FileAccess.Write,FileShare.None))CopyBounded(input,output,entry.Length);
                         if(Safe.Hash(prepared)!=file.Expected)throw new IOException("O conteúdo do backup não confere: "+file.Path);
                         string rollback=prepared+".rollback";
-                        if(hash==file.After&&HashOrNull(rollback)!=file.After){
+                        if(file.After!=null&&hash==file.After&&HashOrNull(rollback)!=file.After){
                             if(resume)DeleteTemporary(rollback);
                             Backup(target,rollback,file.After);
                         }
@@ -110,7 +111,8 @@ public sealed partial class InstalledSnapshotInstaller {
                     Closed(receipt.Manifest.Game);
                     string current=Safe.In(stage,Fingerprint(file.Path)+".rollback");
                     if(HashOrNull(Target(file.Path))==file.Expected)continue;
-                    if(!File.Exists(current))throw new IOException("A cópia de recuperação está ausente: "+file.Path);
+                    if(file.After!=null&&!File.Exists(current))throw new IOException("A cópia de recuperação está ausente: "+file.Path);
+                    if(file.After==null)CreateParents(file.Path,new List<string>());
                     ReplaceChecked(Safe.In(stage,Fingerprint(file.Path)),Target(file.Path),file.Expected,file.After,Safe.In(stage,"replace"));
                     restored.Add(file);
                     if(afterReplace!=null)afterReplace();
@@ -122,7 +124,10 @@ public sealed partial class InstalledSnapshotInstaller {
                 keep=false;
             }catch(Exception failure){
                 foreach(var file in restored.AsEnumerable().Reverse()){
-                    try{ReplaceChecked(Safe.In(stage,Fingerprint(file.Path)+".rollback"),Target(file.Path),file.After,file.Expected,Safe.In(stage,"replace"));}
+                    try{
+                        if(file.After==null)DeleteChecked(Target(file.Path),file.Expected);
+                        else ReplaceChecked(Safe.In(stage,Fingerprint(file.Path)+".rollback"),Target(file.Path),file.After,file.Expected,Safe.In(stage,"replace"));
+                    }
                     catch(IOException){keep=true;}catch(UnauthorizedAccessException){keep=true;}
                 }
                 if(keep)throw new IOException("Restauração interrompida. Os arquivos de recuperação foram preservados. Tente restaurar o backup novamente.",failure);
@@ -149,7 +154,7 @@ public sealed partial class InstalledSnapshotInstaller {
             string stage=Safe.In(destination,".mod-loader-snapshot-"+receipt.Id);
             Safe.NoLinks(stage);
             if(Directory.Exists(stage)) {
-                foreach(var change in receipt.Files) {
+                foreach(var change in receipt.Files.Concat(receipt.Retired)) {
                     DeleteTemporary(Safe.In(stage,Fingerprint(change.Path)));
                     DeleteTemporary(Safe.In(stage,Fingerprint(change.Path)+".rollback"));
                     DeleteTemporary(Safe.In(stage,"replace-"+Fingerprint(change.Path)));

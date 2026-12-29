@@ -75,7 +75,8 @@ internal sealed partial class P2PService {
     }
 
     void RestoreSession(P2PSession session,bool skipPayload) {
-        if(session.Sender&&session.Discarded)return;
+        session.DecisionDevice=null;
+        if(session.Sender&&session.Discarded&&!session.AwaitingCancelReceipt)return;
         if(session.Lifecycle&&session.Sender) {
             foreach(var recipient in session.Recipients.Where(peer=>!peer.ReceiptClosed)) {
                 // A previous receiving session may already have restored the
@@ -85,7 +86,7 @@ internal sealed partial class P2PService {
                 if(session.CompareBeforePack&&!session.Completed)
                     TryHostDecisionIo(()=>ConfigureHostDecision(session,recipient.Device,true));
             }
-            if(!session.Completed&&!skipPayload)ConfigureOutgoing(session);
+            if(!session.Completed&&!session.Discarded&&!skipPayload)ConfigureOutgoing(session);
             return;
         }
         if(session.Peer!=null)Engine.ConfigurePeerWithRelay(session.Peer,session.ReceiptClosed?null:session.RelayDevice);
@@ -236,15 +237,24 @@ internal sealed partial class P2PService {
         return notice;
     }
 
+    void FinishOutgoingReceipts(P2PSession session){
+        foreach(var recipient in session.Recipients){
+            if(!recipient.ReceiptClosed){
+                var completion=Engine.Get("db/completion?folder="+ReceiptFolderId(session,recipient.Device)+"&device="+recipient.Device);
+                if(completion==null||!completion.ContainsKey("remoteState")||Convert.ToString(completion["remoteState"])!="notSharing")continue;
+                // The engine may already have detached the folder when deletion
+                // fails. Never wait for a second remote state from a missing folder.
+                recipient.ReceiptClosed=true;
+                Save();
+            }
+            CloseReceipt(session,recipient.Device);
+        }
+    }
+
     void ProcessOutgoing(P2PSession session) {
         if(session.Completed){
             TryCleanupCompletedTransfer(session);
-            foreach(var recipient in session.Recipients.Where(peer=>!peer.ReceiptClosed)){
-                var completion=Engine.Get("db/completion?folder="+ReceiptFolderId(session,recipient.Device)+"&device="+recipient.Device);
-                if(completion==null||!completion.ContainsKey("remoteState")||Convert.ToString(completion["remoteState"])!="notSharing")continue;
-                CloseReceipt(session,recipient.Device);
-                recipient.ReceiptClosed=true;Save();
-            }
+            FinishOutgoingReceipts(session);
             return;
         }
         foreach(var recipient in session.Recipients){
@@ -443,7 +453,7 @@ internal sealed partial class P2PService {
         string folder=NoticeDirectory(session,recipient);
         if(!Directory.Exists(folder))return;
         Engine.RemoveFolder(ReceiptFolderId(session,recipient));
-        P2PPack.DeleteSnapshot(folder);
+        P2PPack.DeleteSnapshot(folder,0);
     }
 
     void FinishIncoming(P2PSession session) {
@@ -486,7 +496,7 @@ internal sealed partial class P2PService {
         Task.Run(()=>{
             var elapsed=Stopwatch.StartNew();
             try{
-                Action checkpoint=()=>{if(disposed)throw new OperationCanceledException();};
+                Action checkpoint=()=>{if(disposed||session.HostStopped)throw new OperationCanceledException();};
                 checkpoint();
                 session.InstallProgress=null;
                 if(session.Phase==null)Notify(true);
@@ -605,6 +615,7 @@ internal sealed partial class P2PService {
 
     internal void PreserveInterrupted(P2PSession session) {
         lock(session){
+            if(session.Completed||session.Discarded)return;
             session.Held=true;
             session.RecoveryPending=false;
             if(Engine.Running)Engine.Pause(session.Id,true);
@@ -646,7 +657,6 @@ internal sealed partial class P2PService {
             session.AutoInstall=false;
             session.Error=null;
             SetPhase(session,"discarded");
-            ForgetSyncDifferences(session);
             TryCleanupCompletedTransfer(session);
         }
     }

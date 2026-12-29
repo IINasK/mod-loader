@@ -114,7 +114,7 @@ internal static class GeneralP2PWanTests {
         }
     }
     static long InterruptReceiver(string root,string helper,GeneralModState state,FixedCatalog catalog,
-        FixedFile largeFile,bool cancel,Action<bool,string> check){
+        FixedFile largeFile,bool cancel,Action<bool,string> check,bool cancelFromHost=false){
         Directory.CreateDirectory(root);
         string target=OnlineTests.Fixture(root,"b"),data=Safe.In(root,"rd");
         string file=Safe.In(target,largeFile.Path);
@@ -151,6 +151,18 @@ internal static class GeneralP2PWanTests {
                             !Directory.Exists(host.Folder(sent))&&!Directory.Exists(folder),"cancel and acknowledge");
                     }
                 }
+                if(cancelFromHost){
+                    string prior=Directory.GetFiles(Safe.In(host.Root,"connection-status/"+sent.Id),
+                        "host-decision.json",SearchOption.AllDirectories).Single();
+                    // Block publication before shutdown. Reopening must retry the
+                    // notification independently of the already released ZIP.
+                    using(File.OpenRead(prior)){
+                        host.CancelSend(sent);
+                        Wait(()=>sent.TransportReleased&&!Directory.Exists(host.Folder(sent)),"release canceled host payload offline");
+                        host.Dispose();
+                    }
+                    check(sent.AwaitingCancelReceipt&&Directory.Exists(folder),"An offline receiver keeps its partial until notified.");
+                }
                 long restart=link.Bytes;
                 using(var reopened=open()){
                     var pending=reopened.SnapshotSessions().Single();
@@ -161,6 +173,30 @@ internal static class GeneralP2PWanTests {
                         return 0;
                     }
                     check(pending.RecoveryPending&&!pending.Completed&&Directory.Exists(folder),"A partial ZIP offers recovery.");
+                    if(cancelFromHost){
+                        using(var restarted=new P2PService(Safe.In(root,"h"),Safe.In(root,"out"),true)){
+                            restarted.EnableInstalledReceive(catalog,Safe.In(root,"hd"),true);
+                            restarted.Start(_=>{},helper);
+                            reopened.Start(_=>{},helper);
+                            string control=Safe.In(restarted.Root,"connection-status/"+sent.Id);
+                            string status=Directory.GetFiles(control,"host-decision.json",SearchOption.AllDirectories).Single();
+                            var outgoing=restarted.SnapshotSessions().Single(s=>s.Id==sent.Id);
+                            Wait(()=>restarted.HasCancelNotice(outgoing,reopened.Engine.Device),"republish authenticated cancellation");
+                            // Block removal only after publication. Holding the old
+                            // progress file here would also forbid its replacement.
+                            using(File.OpenRead(status))
+                            using(var route=new Link(restarted.Engine.ListenPort)){
+                                reopened.Engine.ConfigurePeer(restarted.Engine.Device,route.Address);
+                                Wait(()=>pending.Discarded&&pending.ReceiptClosed&&restarted.SnapshotSessions().Any(s=>
+                                    s.Id==sent.Id&&s.Recipients.Single().ReceiptClosed),"cancel after both peers restart");
+                                check(File.Exists(status)&&!Directory.Exists(folder),"Locked control data does not retain the partial ZIP.");
+                            }
+                            Wait(()=>!restarted.SnapshotSessions().Any(s=>s.Id==sent.Id),"retry locked control cleanup");
+                            check(!File.Exists(file)&&!pending.RecoveryPending&&!Directory.Exists(control),
+                                "Remote cancellation releases partial data and status channels without installing.");
+                        }
+                        return 0;
+                    }
                     reopened.PreserveInterrupted(pending);
                     reopened.Start(_=>{},helper);
                     reopened.Engine.ConfigurePeer(host.Engine.Device,link.Address);
@@ -209,6 +245,7 @@ internal static class GeneralP2PWanTests {
         try{
             resumedBytes=InterruptReceiver(Safe.In(root,"retry"),helper,state,catalog,largeFile,false,check);
             InterruptReceiver(Safe.In(root,"cancel"),helper,state,catalog,largeFile,true,check);
+            InterruptReceiver(Safe.In(root,"remote"),helper,state,catalog,largeFile,false,check,true);
         }catch(Exception ex){
             Safe.WriteJson(Safe.In(root,"resultado-recovery.json"),new{Passed=false,Tests=checks,Error=ex.ToString()});throw;
         }

@@ -618,7 +618,7 @@ internal sealed partial class GeneralProjectHome : Form {
         if(IsDisposed||!File.Exists(Path.Combine(projectData,"P2P","sessions.json")))return;
         try{
             var service=SharingService(projectData);
-            if(!service.NeedsDiagnosticConnection()&&!service.SnapshotSessions().Any(s=>!s.Completed&&!s.Discarded||Directory.Exists(service.Folder(s))||s.Lifecycle&&(s.Sender?s.Recipients.Any(peer=>!peer.ReceiptClosed):!s.ReceiptClosed)||!s.Sender&&s.Completed&&!s.ListImported))return;
+            if(!service.NeedsSharingConnection())return;
             if(project!=null)service.SetPreparationState(store.Load(project));
             await RecoverSharing(this,service);
             await Task.Run(()=>{

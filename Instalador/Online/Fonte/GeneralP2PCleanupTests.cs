@@ -19,6 +19,8 @@ internal static class GeneralP2PCleanupTests {
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
             BackupRetention(root,check);
+            GenericRetirement(root,check);
+            GenericRetirement(Directory.CreateDirectory(Safe.In(root,"nc")).FullName,check,true);
             BlockedRollback(root,check);
             PrivatePayloads(root,check);
             Safe.WriteJson(Safe.In(root,"resultado-p2p-cleanup.json"),new{Passed=true,Checks=checks,RealGameTouched=false,NetworkUsed=false});
@@ -310,7 +312,7 @@ internal static class GeneralP2PCleanupTests {
             try{service.DiscardIncoming(incoming);}catch(IOException){blocked=true;}
             check(blocked&&!incoming.Discarded&&Directory.Exists(folder),"An unsaved committed project stays recoverable.");
             service.DiscardIncoming(incoming);
-            check(calls==2&&incoming.ListImported&&incoming.Discarded&&!incoming.Completed&&incoming.SyncBackupAvailable&&
+            check(calls==2&&incoming.ListImported&&incoming.Discarded&&!incoming.Completed&&incoming.SyncBackupAvailable&&incoming.InstallArtifactsCleaned&&
                 File.ReadAllText(path)=="2"&&!Directory.Exists(folder),"Discard after commit keeps registration and backup without confirming parity.");
         }
         check(installer.HasSyncBackup(id)&&archives().Length==1,"A single backup is created on request.");
@@ -373,6 +375,7 @@ internal static class GeneralP2PCleanupTests {
         string abandoned=Guid.NewGuid().ToString("N");
         string oldStage=Directory.CreateDirectory(Safe.In(game,".mod-loader-snapshot-"+abandoned)).FullName;
         File.WriteAllText(Safe.In(oldStage,new string('a',32)),"partial");
+        File.WriteAllText(Safe.In(oldStage,new string('c',32)+".pending"),"not committed");
         string recovery=Safe.In(oldStage,new string('b',32)+".rollback");
         File.WriteAllText(recovery,"original");
         bool refused=false;
@@ -396,11 +399,138 @@ internal static class GeneralP2PCleanupTests {
             check(!Directory.Exists(oldStage),"Resuming removes the interrupted extraction before allocating another.");
             check(failed&&locked!=null&&Directory.GetFiles(game,"*.rollback",SearchOption.AllDirectories).Length==1,
                 "A failed reversal must retain the verified original until recovery.");
+            string recoveryFile=Directory.GetFiles(game,"*.rollback",SearchOption.AllDirectories).Single();
+            bool blocked=false;
+            using(File.OpenRead(recoveryFile)){
+                try{new InstalledSnapshotInstaller(game,data,catalog,true).DiscardInterrupted(transaction,zip,hash);}
+                catch(IOException){blocked=true;}
+            }
+            check(blocked&&File.ReadAllText(target)=="original"&&File.Exists(recoveryFile),
+                "A locked journal copy must remain retryable after a durable reversal.");
             new InstalledSnapshotInstaller(game,data,catalog,true).DiscardInterrupted(transaction,zip,hash);
             check(File.ReadAllText(target)=="original"&&Directory.GetDirectories(game,".mod-loader-*").Length==0&&
                 Directory.GetFiles(data,"*.zip",SearchOption.AllDirectories).Length==0,
                 "Retrying discard restores the original and releases temporary backups.");
         }
+    }
+
+    static void GenericRetirement(string root,Action<bool,string> check,bool cyberpunk=false){
+        var catalog=new FixedCatalog{Schema=1,Id="cleanup",GameVersion="2.5",GameFileVersion="2.5.0.0",
+            Packages=new List<FixedMod>(),Defaults=new List<FixedDefault>()};
+        const string settings="mods/fixture/settings.lua",unrelated="mods/fixture/local.lua",
+            kept="r6/scripts/kept.reds",selected="archive/pc/mod/selected.archive";
+        string main=cyberpunk?"r6/scripts/main.reds":"mods/fixture/main.lua";
+        string obsolete=cyberpunk?"r6/audioware/old.yaml":"mods/fixture/old.lua";
+        string independent=cyberpunk?"r6/scripts/other.reds":"mods/other/main.lua";
+        string game=cyberpunk?OnlineTests.Fixture(root,"gr"):Directory.CreateDirectory(Safe.In(root,"gr")).FullName;
+        string data=Directory.CreateDirectory(Safe.In(root,"gd")).FullName;
+        File.WriteAllText(Safe.In(game,".fixture-only"),"fixture");
+        Func<string,GeneralModEntry> version=number=>new GeneralModEntry{Id="fixture",Name="Fixture",DefaultVariant="default",
+            Variants=new List<GeneralModVariant>{new GeneralModVariant{Id="default",Name="Default",Sources=new List<string>{
+                "https://github.com/example/coop-fixture/releases/download/v"+number+"/CoopFixture-"+number+".zip"}}}};
+        var previous=version("1.0.0");
+        var local=new GeneralModState{Destination=game};
+        local.List.Mods.Add(previous);
+        new GeneralModLibrary(Safe.In(data,"lista.json")).Save(local);
+        var generic=new GeneralModInstaller(game,Safe.In(data,"Instalacoes"));
+        Action<string,string,Dictionary<string,string>> install=(name,key,files)=>{
+            string archive=Safe.In(root,name+".zip");
+            using(var zip=ZipFile.Open(archive,ZipArchiveMode.Create))
+                foreach(var pair in files)
+                    using(var writer=new StreamWriter(zip.CreateEntry(pair.Key).Open()))writer.Write(pair.Value);
+            generic.Install(archive,key,null);
+        };
+        var prior=new Dictionary<string,string>{{main,"return 1"},{obsolete,"return 0"},{settings,"return { localSetting = 1 }"}};
+        if(cyberpunk){prior.Add(kept,"module Kept");prior.Add(selected,"old archive");}
+        install("prior",P2PPack.Slot(previous,previous.Variants.Single(),0),prior);
+        File.WriteAllText(Safe.In(game,unrelated),"local script");
+        var manifest=new InstalledSnapshotManifest{Name="Fixture",Game="generic",ModsOnly=true};
+        if(cyberpunk){manifest.Game="cyberpunk2077";manifest.GameFileVersion=catalog.GameFileVersion;}
+        manifest.List.Mods.Add(version("2.0.0"));
+        manifest.List.Mods.Add(new GeneralModEntry{Id="other",Name="Other",DefaultVariant="default",
+            Variants=new List<GeneralModVariant>{new GeneralModVariant{Id="default",Name="Default",
+                Sources=new List<string>{"installed://other/default"}}}});
+        string pack=Safe.In(root,"replacement.zip");
+        using(var zip=ZipFile.Open(pack,ZipArchiveMode.Create)){
+            foreach(var pair in new Dictionary<string,string>{{main,"return 2"},{independent,"return 3"}}){
+                byte[] bytes=Encoding.UTF8.GetBytes(pair.Value);
+                var file=new InstalledSnapshotFile{Path=pair.Key,Kind="file",Sha256=InstalledSnapshot.Hash(bytes),Size=bytes.Length,
+                    Owners=new List<string>{pair.Key==main?"fixture/default":"other/default"}};
+                manifest.Files.Add(file);
+                using(var stream=zip.CreateEntry(InstalledSnapshot.Entry(file)).Open())stream.Write(bytes,0,bytes.Length);
+            }
+            using(var writer=new StreamWriter(zip.CreateEntry("manifest.json").Open(),new UTF8Encoding(false)))
+                writer.Write(Safe.Json.Serialize(manifest));
+        }
+        string hash=Safe.Hash(pack);
+        var preview=InstalledSnapshot.Read(pack,hash,catalog);
+        var installer=new InstalledSnapshotInstaller(game,data,catalog,true);
+        Func<bool,int,string> receive=(backup,fail)=>installer.Install(pack,hash,null,failAfter:fail,
+            chooseVersion:change=>true,chooseUpdates:count=>backup,receivingP2P:true,modsOnlyPreview:preview,syncBackup:backup);
+        Func<string,string> read=path=>File.ReadAllText(Safe.In(game,path));
+        if(cyberpunk){
+            string unknown=receive(false,-1);
+            check(installer.ReadLocalUnavailable(unknown).SequenceEqual(new[]{"fixture"})&&read(main)=="return 1"&&
+                read(obsolete)=="return 0"&&read(kept)=="module Kept"&&read(selected)=="old archive",
+                "Without the host's NightCoop inventory no old Cyberpunk payload is retired.");
+            // The review groups eligible files of one owner. A divergent
+            // host script is review-only, separate from the local archive.
+            preview.NightCoopExtraHashes=new Dictionary<string,string>{
+                {FixedInstaller.SyncFolderId(kept),InstalledSnapshot.Hash(Encoding.UTF8.GetBytes("module OtherBuild"))}};
+            var native=new FixedInstaller(catalog,game,true);
+            var review=native.PlanNightCoopExtras(preview,()=>{},data);
+            var approved=review.Single(extra=>extra.CanBackup&&extra.Files.Any(file=>file.Path==selected)).Files.ToList();
+            check(review.Any(extra=>extra.Different&&!extra.CanBackup&&extra.Files.Any(file=>file.Path==kept))&&approved.Count==1,
+                "The old generic package includes separate reviewed extras to keep and to back up.");
+            string updated=installer.Install(pack,hash,null,chooseVersion:change=>true,chooseUpdates:count=>false,
+                receivingP2P:true,modsOnlyPreview:preview,syncBackup:false,exactCleanup:approved);
+            check(installer.ReadLocalUnavailable(updated).Length==0&&read(main)=="return 2"&&
+                !File.Exists(Safe.In(game,obsolete))&&read(kept)=="module Kept"&&read(selected)=="old archive",
+                "The version transaction leaves both reviewed NightCoop extras intact and retires only obsolete non-inventory data.");
+            native.ApplySyncCleanup(approved,preview,preview.Files.Select(file=>file.Path),message=>{},data);
+            check(read(kept)=="module Kept"&&!File.Exists(Safe.In(game,selected)),
+                "The separate extras backup moves only the approved archive.");
+            native.Undo(message=>{});
+            check(read(kept)=="module Kept"&&read(selected)=="old archive","Undo restores the explicitly selected archive byte for byte.");
+            return;
+        }
+        bool failed=false;
+        try{receive(true,1);}catch(IOException){failed=true;}
+        check(failed&&read(main)=="return 1"&&read(obsolete)=="return 0"&&!File.Exists(Safe.In(game,independent)),
+            "Rolling back a failed P2P update restores removed scripts and replacements together.");
+        File.WriteAllText(Safe.In(game,obsolete),"user edit");
+        string partial=receive(false,-1);
+        check(installer.ReadLocalUnavailable(partial).SequenceEqual(new[]{"fixture"})&&read(obsolete)=="user edit"&&
+            read(main)=="return 1"&&read(independent)=="return 3"&&installer.ReadManifest(partial).List.Mods.Single().Id=="other",
+            "Modified obsolete scripts block only their own mod and prevent a false full-install receipt.");
+        File.WriteAllText(Safe.In(game,obsolete),"return 0");
+        install("shared","another/default/0/shared",new Dictionary<string,string>{{obsolete,"return 0"}});
+        partial=receive(false,-1);
+        check(installer.ReadLocalUnavailable(partial).SequenceEqual(new[]{"fixture"})&&read(obsolete)=="return 0"&&read(main)=="return 1",
+            "Another generic receipt sharing the old script prevents its removal.");
+        generic.Remove("another/default/0/shared",forgetOnly:true);
+        Func<bool,string> interrupt=backup=>{
+            string transaction=null;
+            try{
+                installer.Install(pack,hash,message=>{
+                    if(message.EndsWith(obsolete,StringComparison.Ordinal))throw new OperationCanceledException();
+                },chooseVersion:change=>true,chooseUpdates:count=>backup,receivingP2P:true,modsOnlyPreview:preview,
+                    syncBackup:backup,transaction:value=>transaction=value);
+            }catch(OperationCanceledException){return transaction;}
+            throw new IOException("Expected an interruption after retiring the old script.");
+        };
+        string discarded=interrupt(false);
+        check(!File.Exists(Safe.In(game,obsolete))&&installer.DiscardInterrupted(discarded,pack,hash)==null&&
+            read(main)=="return 1"&&read(obsolete)=="return 0"&&!Directory.GetFiles(data,"*.zip",SearchOption.AllDirectories).Any(),
+            "Discard after removing an old script restores it even without an optional backup.");
+        string pending=interrupt(true);
+        string id=receive(true,-1);
+        check(id==pending&&installer.ReadLocalUnavailable(id).Length==0&&read(main)=="return 2"&&!File.Exists(Safe.In(game,obsolete))&&
+            read(settings)=="return { localSetting = 1 }"&&read(unrelated)=="local script"&&installer.HasSyncBackup(id),
+            "A resumed generic release retires its unchanged obsolete script, preserving settings and loose files.");
+        installer.RestoreSyncBackup(id);
+        check(read(main)=="return 1"&&read(obsolete)=="return 0"&&!installer.HasSyncBackup(id),
+            "The optional P2P backup restores the obsolete script along with the replaced version.");
     }
 
     static string Pack(string root,Dictionary<string,string> files) {

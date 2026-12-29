@@ -263,6 +263,8 @@ internal static class GeneralP2PLifecycleTests {
             checks.Add("The receiver gets the host's real scan counts without its local path or mod name.");
             host.CancelSend(checking);
             Wait(()=>!host.SnapshotSessions().Contains(checking),"The scan did not cancel.");
+            Check(checks,watching.Discarded&&!Directory.Exists(friend.Folder(watching))&&watching.ReceiptClosed,
+                "Host cancellation discards the waiting receiver without a local click.");
             File.WriteAllText(broken,"missing payload");
             foreach(bool full in new[]{false,true}){
                 install.Reset();
@@ -454,7 +456,13 @@ internal static class GeneralP2PLifecycleTests {
                 Check(checks,differences.Length>2&&differences.Any(item=>item.Kind=="kept"&&item.Mod=="keep"&&item.Path==keep)&&
                     differences.Any(item=>item.Kind=="different"&&item.Path==outside),
                     "Completed comparison keeps only unresolved paths and their origin across restarts.");
-                reopened.DismissCompletedTransfer(session);
+                string reportPath=Safe.In(reopened.PrivateFolder(session),session.Id+"-sync-differences.json");
+                using(File.OpenRead(reportPath)){
+                    reopened.DismissCompletedTransfer(session);
+                    Check(checks,session.CleanupPending&&session.HistoryDismissed,"Locked private reports must be retried.");
+                }
+                session.NextCleanupUtc=DateTime.MinValue;
+                reopened.CleanupCompletedTransfers();
                 Check(checks,reopened.ReadSyncDifferences(session)==null,"Dismissing the transfer discards its local differences report.");
             }
             new FixedInstaller(catalog,target,true).Undo(_=>{});
@@ -736,6 +744,11 @@ internal static class GeneralP2PLifecycleTests {
         WriteSyncFile(receiverGame,same,"same outside package");
         WriteSyncFile(hostGame,different,"host file");
         WriteSyncFile(receiverGame,different,"receiver file");
+        const string lockedHost="archive/pc/mod/busy-host.archive",lockedReceiver="archive/pc/mod/busy-receiver.archive";
+        foreach(string game in new[]{hostGame,receiverGame}){
+            WriteSyncFile(game,lockedHost,"same host extra");
+            WriteSyncFile(game,lockedReceiver,"same receiver extra");
+        }
         WriteSyncFile(receiverGame,save,"local save");
         WriteSyncFile(receiverGame,profile,"return { local_value = 42 }");
         string blockedGame=OnlineTests.Fixture(root,"b"),blockedData=Safe.In(root,"bd");
@@ -749,8 +762,11 @@ internal static class GeneralP2PLifecycleTests {
         using(var host=Service(root,"dh",hostData,helper))
         using(var receiver=Service(root,"dr",receiverData,helper))
         using(var blocked=Service(root,"db",blockedData,helper)){
+            P2PSession accepted;
+            using(File.Open(Safe.In(hostGame,lockedHost),FileMode.Open,FileAccess.Read,FileShare.None))
+            using(File.Open(Safe.In(receiverGame,lockedReceiver),FileMode.Open,FileAccess.Read,FileShare.None)){
             var sent=host.BeginDeferred(hostState,new[]{"shared"},true,compareBeforePack:true,modsOnly:true);
-            var accepted=receiver.Accept(host.Invitation(sent),receiverGame,true);
+            accepted=receiver.Accept(host.Invitation(sent),receiverGame,true);
             ConnectTo(receiver,host);
             Wait(()=>receiver.HasSyncPreview(accepted)||sent.Error!=null,"Missing dirty recipient preview.");
             Check(checks,sent.Error==null,"The host's files pass the installed-mod comparison.");
@@ -762,15 +778,24 @@ internal static class GeneralP2PLifecycleTests {
                     review.Extras.Single(extra=>extra.Files.Any(file=>file.Path==different)).Different&&
                     !review.Extras.SelectMany(extra=>extra.Files).Any(file=>new[]{same,settings,save,profile}.Contains(file.Path)),
                     "The comparison distinguishes an older release, receiver-only files, read-only conflicts, matching extras and private files.");
+                Check(checks,new[]{lockedHost,lockedReceiver}.All(path=>review.Extras.Any(extra=>
+                    extra.Unverified&&!extra.CanBackup&&!extra.Different&&extra.Files.Any(file=>file.Path==path))),
+                    "Locked archives on either PC stay visible without granting backup or claiming a content mismatch.");
                 review.ReceiveOptions=new P2PReceiveOptions{UseHostVersions=true,BackupUpdates=true};
                 return new int[0];
             }).GetAwaiter().GetResult();
             Wait(()=>sent.Completed||accepted.Error!=null||sent.Error!=null,"Dirty recipient transfer did not finish.");
             if(accepted.Error!=null||sent.Error!=null)throw new IOException(accepted.Error??sent.Error);
+            var remaining=receiver.ReadSyncDifferences(accepted);
+            Check(checks,new[]{lockedHost,lockedReceiver}.All(path=>remaining.Any(item=>item.Kind=="unverified"&&item.Path==path)),
+                "The transfer completes with both unreadable extras reported after installation.");
             var incoming=receiver.InstalledManifest(accepted);
             Check(checks,accepted.Completed&&sent.Completed&&incoming.Files.Count==3&&incoming.Files.All(file=>
                 Safe.Hash(Safe.In(receiverGame,file.Path))==Safe.Hash(Safe.In(hostGame,file.Path))),
                 "The recognized older version is replaced and the missing installed file arrives.");
+            }
+            Check(checks,new[]{lockedHost,lockedReceiver}.All(path=>Safe.Hash(Safe.In(receiverGame,path))==Safe.Hash(Safe.In(hostGame,path))),
+                "The two unreadable archives remain untouched.");
             Check(checks,File.ReadAllText(Safe.In(receiverGame,settings))=="return { local_value = 7 }"&&
                 File.ReadAllText(Safe.In(receiverGame,unknown))=="return true"&&File.Exists(Safe.In(receiverGame,receiverOnly))&&
                 FixedInstaller.SyncInventoryEntry(unknown,Safe.Hash(Safe.In(receiverGame,unknown)))&&

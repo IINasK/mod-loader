@@ -243,6 +243,7 @@ internal sealed class GeneralSyncDifferencesDialog : GeneralDialog {
             if(showSource)grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = T("ZIP de origem","Source ZIP"), Width = 210 });
             foreach (var difference in differences.OrderBy(item => item.Kind).ThenBy(item => item.Mod).ThenBy(item => item.Path)) {
                 string status = difference.Kind == "found" ? T("Encontrado no jogo","Found in game")
+                    : difference.Kind == "unverified" ? T("Não verificado","Unverified")
                     : difference.Kind == "kept" ? T("Extra mantido", "Extra kept")
                     : difference.Kind == "missing" ? T("Ausente neste PC", "Missing on this PC") : T("Arquivo diferente", "Different file");
                 if(inventory){

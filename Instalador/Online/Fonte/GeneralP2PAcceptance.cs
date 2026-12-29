@@ -48,6 +48,7 @@ internal sealed partial class P2PService {
         new Dictionary<P2PSession,Dictionary<string,Task<bool>>>();
 
     const string HostDecisionFile="host-decision.json";
+    const string HostCanceled="host_canceled";
     internal const string HostWaiting="waiting_for_host_choice",HostApproved="host_approved",HostDeclined="host_declined";
 
     internal const string HostPreparing="host_preparing",HostPreparationFailed="host_preparation_failed",
@@ -76,6 +77,7 @@ internal sealed partial class P2PService {
         else if(new FileInfo(ignore).Length>128||File.ReadAllText(ignore)!=rules)
             throw new IOException("As regras da pasta de aprovação P2P foram alteradas.");
         Engine.ConfigureFolder(Path.GetFileName(folder),folder,"Mod Loader connection status",host,remote);
+        session.DecisionDevice=remote;
     }
     void ReceiveHostDecision(P2PSession session){
         if(session.CompareBeforePack&&!session.Completed&&!session.Discarded)
@@ -91,18 +93,19 @@ internal sealed partial class P2PService {
     }
 
     void PublishHostDecision(P2PSession session,string receiver,string phase,P2PSyncProgress progress=null){
+        if(session.Discarded&&phase!=HostCanceled)return;
         TryHostDecisionIo(()=>{
             string folder=HostDecisionFolder(session,receiver);
             string path=Safe.In(folder,HostDecisionFile);
             Safe.NoLinks(path);
+            if(session.DecisionDevice!=receiver||!File.Exists(path)){
+                Engine.EnsurePeer(receiver);
+                ConfigureHostDecision(session,receiver,true);
+            }
             if(File.Exists(path)){
                 P2PSyncProgress previous;
                 if(ReadHostDecision(session,receiver,out previous)==phase&&
                     (progress==null?previous==null:previous!=null&&progress.Done==previous.Done&&progress.Total==previous.Total&&progress.Packing==previous.Packing))return;
-            }else{
-                // The verified device gets only this status folder until the host approves the pack.
-                Engine.EnsurePeer(receiver);
-                ConfigureHostDecision(session,receiver,true);
             }
             WriteSyncMessage(session,receiver,path,HostDecisionFile,phase,progress);
             ScanSyncFolder(Path.GetFileName(folder));
@@ -111,6 +114,9 @@ internal sealed partial class P2PService {
     string ReadHostDecision(P2PSession session,string receiver){
         P2PSyncProgress progress;
         return ReadHostDecision(session,receiver,out progress);
+    }
+    internal bool HasCancelNotice(P2PSession session,string receiver){
+        return ReadHostDecision(session,receiver)==HostCanceled;
     }
     string ReadHostDecision(P2PSession session,string receiver,out P2PSyncProgress progress){
         progress=null;
@@ -128,24 +134,22 @@ internal sealed partial class P2PService {
                 (!envelope.Packing||envelope.Total==100)&&
                 SameNoticeTag(HostScanTag(session,receiver,envelope.Tag,envelope.Done,envelope.Total,envelope.Packing),envelope.ProgressTag))
                 verified=new P2PSyncProgress{Done=envelope.Done,Total=envelope.Total,Packing=envelope.Packing};
-            if(value==HostWaiting||value==HostApproved||value==HostDeclined||HostAcknowledgedChoice(value))phase=value;
+            if(value==HostWaiting||value==HostApproved||value==HostDeclined||value==HostCanceled||HostAcknowledgedChoice(value))phase=value;
         });
         progress=verified;
         return phase;
     }
     void CloseHostDecision(P2PSession session){
         if(!session.CompareBeforePack)return;
-        TryHostDecisionIo(()=>{
-            string root=HostDecisionRoot(session);
-            Safe.NoLinks(root);
-            if(!Directory.Exists(root))return;
-            foreach(var folder in Directory.GetDirectories(root).Where(path=>Regex.IsMatch(Path.GetFileName(path),@"\Aml-[a-f0-9]{32}\z"))){
-                Safe.NoLinks(folder);
-                if(Engine.Running)Engine.RemoveFolder(Path.GetFileName(folder));
-                P2PPack.DeleteSnapshot(folder);
-            }
-            if(!Directory.EnumerateFileSystemEntries(root).Any())Directory.Delete(root);
-        });
+        string root=HostDecisionRoot(session);
+        Safe.NoLinks(root);
+        if(!Directory.Exists(root))return;
+        foreach(var folder in Directory.GetDirectories(root).Where(path=>Regex.IsMatch(Path.GetFileName(path),@"\Aml-[a-f0-9]{32}\z"))){
+            Safe.NoLinks(folder);
+            if(Engine.Running)Engine.RemoveFolder(Path.GetFileName(folder));
+            P2PPack.DeleteSnapshot(folder,0);
+        }
+        if(!Directory.EnumerateFileSystemEntries(root).Any())Directory.Delete(root);
     }
     static void TryHostDecisionIo(Action action){
         try{action();}
