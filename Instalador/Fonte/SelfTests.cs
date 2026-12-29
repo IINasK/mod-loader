@@ -34,7 +34,7 @@ static class SelfTests {
         try {
             foreach(string bad in new[]{"../fora","/bin/a","bin/../../fora","bin\\a","bin/a:stream","bin/a.","bin/a /b","bin/CON.txt","bin/LPT1","bin//a","bin/./a","C:/fora","bin/a\n","bin/a*"}) Throws(()=>Safe.In(run,bad),"caminho rejeitado: "+bad.Replace("\n","\\n"));
             Check(Safe.In(run,"r6/scripts/ação com espaço.reds").StartsWith(run+"\\"),"acentos e espaços preservados");
-            Check(Installer.VersionSupported("2.5")&&Installer.VersionSupported("2.50")&&Installer.VersionSupported("2.5.0.0")&&!Installer.VersionSupported("2.31")&&!Installer.VersionSupported("2.51")&&!Installer.VersionSupported("2.5.1")&&!Installer.VersionSupported("2.5.0.1"),"versão 2.5 exata, sem aceitar outro patch");
+            Check(Installer.VersionSupported("2.5")&&Installer.VersionSupported("2.50")&&Installer.VersionSupported("2.5.0.0")&&!Installer.VersionSupported("2.31")&&Installer.VersionSupported("2.51")&&Installer.VersionSupported("2.5.1")&&Installer.VersionSupported("2.5.0.1")&&!Installer.VersionSupported("2.05"),"A versão do catálogo é o mínimo aceito.");
             string atom=Area("copia-adulterada"); File.WriteAllText(Path.Combine(atom,"source"),"conteúdo adulterado"); File.WriteAllText(Path.Combine(atom,"target"),"preservar original");
             Throws(()=>Safe.CopyAtomic(Path.Combine(atom,"source"),Path.Combine(atom,"target"),new string('0',64)),"hash incorreto bloqueia substituição atômica"); Check(File.ReadAllText(Path.Combine(atom,"target"))=="preservar original","cópia inválida deixa destino intacto");
             var p=Make(Area("pacote"),Files()); string g=Game("instalar");

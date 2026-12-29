@@ -84,17 +84,12 @@ public sealed partial class FixedInstaller {
         }
     }
 
-    void VerifyExtraCleanupBuild() {
-        if(!Installer.VersionSupported(FixedData.GameVersion(game))||FixedData.GameBuild(game)!=catalog.GameFileVersion)
-            throw new IOException("A limpeza precisa da mesma versão do jogo indicada no catálogo.");
-    }
-
     HashSet<string> KnownModPaths() {
         return new HashSet<string>(catalog.Packages.SelectMany(NightCityDensity.KnownFiles).Select(file=>file.Path),StringComparer.OrdinalIgnoreCase);
     }
 
     List<string> FindExtraPaths(bool includeKnown=false,bool verifyBuild=true,Action checkpoint=null) {
-        if(verifyBuild)VerifyExtraCleanupBuild();
+        if(verifyBuild)FixedData.ValidateGameBuild(game,catalog.GameFileVersion);
         var known = KnownModPaths();
         var paths = new List<string>();
         foreach (string root in ExtraFileRoots) {
@@ -188,7 +183,7 @@ public sealed partial class FixedInstaller {
     }
 
     List<string> SelectedExtraPaths(IEnumerable<string> selected) {
-        VerifyExtraCleanupBuild();
+        FixedData.ValidateGameBuild(game,catalog.GameFileVersion);
         var paths=selected.Where(SyncModPath).Distinct(StringComparer.OrdinalIgnoreCase).Take(ExtraResetLimit+1).ToArray();
         if(paths.Length>ExtraResetLimit)throw new IOException("Há arquivos extras demais para revisar nesta limpeza.");
         var known=KnownModPaths();

@@ -19,6 +19,7 @@ internal static class GeneralP2PCleanupTests {
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
             BackupRetention(root,check);
+            GameVersions(check);
             GenericRetirement(root,check);
             GenericRetirement(Directory.CreateDirectory(Safe.In(root,"nc")).FullName,check,true);
             BlockedRollback(root,check);
@@ -414,6 +415,24 @@ internal static class GeneralP2PCleanupTests {
         }
     }
 
+    static void GameVersions(Action<bool,string> check){
+        const string baseline="3.0.5813403";
+        FixedData.ValidateRelease("2.5",baseline,baseline);
+        FixedData.ValidateRelease("2.50","3.0.5813404",baseline);
+        FixedData.ValidateRelease("2.51","3.0.5832351",baseline);
+        FixedData.ValidateRelease("2.6","2.6.0.0",baseline);
+        FixedData.ValidateRelease("3.0","1.0",baseline);
+        Action<string,string> reject=(version,build)=>{
+            bool rejected=false;
+            try{FixedData.ValidateRelease(version,build,baseline);}catch(IOException){rejected=true;}
+            check(rejected,"Reject older or unknown game metadata "+version+" / "+build);
+        };
+        reject("2.31","3.0.9999999");
+        reject("2.50","3.0.999");
+        reject("2.51beta",baseline);
+        reject("2.51","unknown");
+    }
+
     static void GenericRetirement(string root,Action<bool,string> check,bool cyberpunk=false){
         var catalog=new FixedCatalog{Schema=1,Id="cleanup",GameVersion="2.5",GameFileVersion="2.5.0.0",
             Packages=new List<FixedMod>(),Defaults=new List<FixedDefault>()};
@@ -422,7 +441,8 @@ internal static class GeneralP2PCleanupTests {
         string main=cyberpunk?"r6/scripts/main.reds":"mods/fixture/main.lua";
         string obsolete=cyberpunk?"r6/audioware/old.yaml":"mods/fixture/old.lua";
         string independent=cyberpunk?"r6/scripts/other.reds":"mods/other/main.lua";
-        string game=cyberpunk?OnlineTests.Fixture(root,"gr"):Directory.CreateDirectory(Safe.In(root,"gr")).FullName;
+        string game=cyberpunk?OnlineTests.Fixture(root,"gr",true):Directory.CreateDirectory(Safe.In(root,"gr")).FullName;
+        if(cyberpunk)FixedData.ValidateGame(game,catalog.Packages,catalog.GameFileVersion);
         string data=Directory.CreateDirectory(Safe.In(root,"gd")).FullName;
         File.WriteAllText(Safe.In(game,".fixture-only"),"fixture");
         Func<string,GeneralModEntry> version=number=>new GeneralModEntry{Id="fixture",Name="Fixture",DefaultVariant="default",

@@ -111,7 +111,7 @@ public static class FixedData {
         }
     }
     public static void Validate(FixedCatalog c) {
-        if(c==null||c.Schema!=1||c.GameVersion!="2.5"||!Regex.IsMatch(c.GameFileVersion??"",@"^\d+(\.\d+){1,3}$")||c.Packages==null||c.Packages.Count==0||c.Packages.Count>200) throw new IOException("Catálogo inválido.");
+        if(c==null||c.Schema!=1||c.GameVersion!=Installer.MinimumGameVersion||!Regex.IsMatch(c.GameFileVersion??"",@"^\d+(\.\d+){1,3}$")||c.Packages==null||c.Packages.Count==0||c.Packages.Count>200) throw new IOException("Catálogo inválido.");
         var ids=new HashSet<string>(StringComparer.Ordinal); var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var immutable=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var m in c.Packages) {
@@ -211,11 +211,24 @@ public static class FixedData {
         return FileVersionInfo.GetVersionInfo(exe).ProductVersion??"não identificada";
     }
     public static string GameBuild(string game) {return (FileVersionInfo.GetVersionInfo(Safe.In(game,"bin/x64/Cyberpunk2077.exe")).FileVersion??"").Trim();}
+    internal static void ValidateGameBuild(string game,string expectedBuild) {
+        ValidateRelease(GameVersion(game),GameBuild(game),expectedBuild);
+    }
+    internal static void ValidateRelease(string version,string build,string expectedBuild) {
+        var release=Installer.ProductRelease(version);
+        var minimum=Installer.ProductRelease(Installer.MinimumGameVersion);
+        if(release==null)throw new IOException("Não foi possível identificar a versão do jogo. Confira a pasta de instalação.");
+        if(release<minimum)throw new IOException("Jogo "+version+". Atualize para "+Installer.MinimumGameVersion+" ou superior.");
+        Version actual,required;
+        if(!Version.TryParse(build,out actual)||!Version.TryParse(expectedBuild,out required))
+            throw new IOException("Não foi possível identificar o build do jogo ou do catálogo.");
+        // A later product release may use a new build numbering scheme.
+        if(release==minimum&&actual<required)
+            throw new IOException("Build "+build+". Atualize o jogo para o build "+expectedBuild+" ou superior.");
+    }
     public static void ValidateGame(string game,IEnumerable<FixedMod> mods,string expectedBuild) {
         foreach(var m in mods){string issue=Incompatibility(m,game);if(issue!=null)throw new IOException(issue);}
-        string version=GameVersion(game);
-        if(!Installer.VersionSupported(version))throw new IOException("Jogo encontrado: "+version+". Esta lista foi preparada para 2.5. Uma atualização exige nova revisão; nada será instalado.");
-        string build=GameBuild(game);if(build!=expectedBuild)throw new IOException("Build do jogo: "+build+". Build preparado: "+expectedBuild+". É necessária revisão antes de instalar; nenhuma versão será substituída.");
+        ValidateGameBuild(game,expectedBuild);
         GameEdition.ValidateGame(game,mods);
         if(mods.Any(x=>x.RequiresRedmod)&&!File.Exists(Safe.In(game,"tools/redmod/bin/redMod.exe")))throw new IOException("Baixe REDmod separadamente na loja antes de instalar este perfil.");
         if(File.Exists(Safe.In(game,"mods/NIGHT CITY ALIVE/info.json")))throw new IOException("Há uma variante REDmod antiga de Night City Alive. Resolva essa variante antes de usar o perfil sem REDmod.");

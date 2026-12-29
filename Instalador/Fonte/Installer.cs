@@ -154,7 +154,19 @@ public sealed class Installer {
         if(fixture && !File.Exists(Path.Combine(Game,".fixture-only"))) throw new IOException("Ambiente de teste inválido.");
         Safe.NoLinks(Game);
     }
-    public static bool VersionSupported(string version) { return Regex.IsMatch(version??"", @"^2\.(5|50)(\.0){0,2}$"); }
+    internal const string MinimumGameVersion="2.5";
+    // Cyberpunk reports the same release as 2.5 or 2.50. File builds use
+    // ordinary integer components and must not use this normalization.
+    internal static Version ProductRelease(string value) {
+        Version parsed;
+        if(!Regex.IsMatch(value??"", @"\A[0-9]+\.[0-9]{1,2}(\.[0-9]+){0,2}\z")||!Version.TryParse(value,out parsed))return null;
+        int minor=value.Split('.')[1].Length==1?parsed.Minor*10:parsed.Minor;
+        return new Version(parsed.Major,minor,Math.Max(0,parsed.Build),Math.Max(0,parsed.Revision));
+    }
+    public static bool VersionSupported(string version) {
+        var release=ProductRelease(version);
+        return release!=null&&release>=ProductRelease(MinimumGameVersion);
+    }
     public void ValidateGame() {
         if(!Environment.Is64BitOperatingSystem) throw new IOException("Este pacote precisa de Windows de 64 bits.");
         if(fixture) return;
@@ -162,7 +174,7 @@ public sealed class Installer {
         string exe=Safe.In(Game,"bin/x64/Cyberpunk2077.exe");
         if(!File.Exists(exe)) throw new IOException("Não encontrei Cyberpunk2077.exe. Escolha a pasta do jogo que contém a pasta bin.");
         string version=FileVersionInfo.GetVersionInfo(exe).ProductVersion;
-        if(!VersionSupported(version)) throw new IOException("Este pacote foi preparado para o Cyberpunk 2077 2.5. Versão encontrada: "+(version??"não identificada")+". Nada foi instalado.");
+        if(!VersionSupported(version)) throw new IOException("Cyberpunk 2077 "+(version??"não identificado")+". É necessária a versão "+MinimumGameVersion+" ou superior.");
         if(pkg.Manifest.RequirePhantomLiberty && !File.Exists(Safe.In(Game,"archive/pc/ep1/ep1.addcont_keystone"))) throw new IOException("Este conjunto precisa da expansão Phantom Liberty instalada. Nada foi instalado.");
         if(pkg.Manifest.RequireRedmod && !File.Exists(Safe.In(Game,"tools/redmod/bin/redMod.exe"))) throw new IOException("Esta variante precisa do REDmod gratuito, instalado separadamente pela loja do jogo.");
         if(File.Exists(Safe.In(Game,"mods/NIGHT CITY ALIVE/info.json"))) throw new IOException("Há uma versão REDMOD antiga de Night City Alive nesta pasta. Remova essa variante com o instalador que a colocou antes de continuar.");

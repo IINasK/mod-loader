@@ -643,7 +643,9 @@ internal static class GeneralP2PLifecycleTests {
         HashSet<string> missing;
         var catalog=GeneralP2PWanTests.Catalog(root,out missing,null);
         var source=OnlineTests.Fixture(root,"h");
-        var target=OnlineTests.Fixture(root,"r");
+        // A clean receiver can have a newer game than the catalog and host.
+        var target=OnlineTests.Fixture(root,"r",true);
+        FixedData.ValidateGame(target,new FixedMod[0],catalog.GameFileVersion);
         var data=Safe.In(root,"rd");
         var state=new GeneralModState{Destination=source,TemplateId=GeneralProjectStore.CyberpunkTemplate,
             List=GeneralModLibrary.Seed(catalog,new ModImportItem[0]),SelectedPreset="all",ProjectName="Coop"};

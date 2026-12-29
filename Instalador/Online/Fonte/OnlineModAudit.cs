@@ -26,7 +26,7 @@ public static class ModAudit {
         try{mods=FixedData.Expand(catalog,ids);}catch(IOException ex){report.Add("catalog","Problema","Seleção",ex.Message,"Confira os mods e as dependências da lista.","Catálogo fixado.");mods=new List<FixedMod>();}
         report.Dependencies=mods.Count(m=>!ids.Contains(m.Id));
         if(game!=null&&mods.Count>0){
-            try{FixedData.ValidateGame(game,new FixedMod[0],catalog.GameFileVersion);report.Add("build","Informação","Jogo","Versão e build do jogo correspondem ao pacote.","Use as versões fixadas das dependências.","Arquivo local: "+Safe.In(game,"bin/x64/Cyberpunk2077.exe"));}
+            try{FixedData.ValidateGame(game,new FixedMod[0],catalog.GameFileVersion);report.Add("build","Informação","Jogo","A versão do jogo atende ao mínimo do catálogo.","Confira a compatibilidade dos mods com a versão instalada.","Arquivo local: "+Safe.In(game,"bin/x64/Cyberpunk2077.exe"));}
             catch(Exception ex){if(!ReadError(ex))throw;report.Add("build","Problema","Jogo",ex.Message,"Confira a pasta e a versão do jogo antes de instalar.","Conferência local de versão/build e variante antiga de Night City Alive.");}
             if(mods.Any(GameEdition.NeedsPL)&&!GameEdition.HasPL(game))report.Add("pl","Problema","Jogo","Phantom Liberty não foi encontrado.","Confira se a expansão está instalada nesta pasta.","Marcador local: archive/pc/ep1/ep1.addcont_keystone");
         }

@@ -57,7 +57,8 @@ public static class OnlineAutoInstallTests {
         var blocked=Clone(catalog);blocked.Packages[1].BlockedReason="falha reproduzida";refuse(()=>AutoInstallPlan.Build(blocked,new[]{"Addon"},game,cache,false),"Item retido bloqueia o fluxo automático, inclusive como dependência");
         refuse(()=>AutoInstallPlan.Build(catalog,new[]{"Unknown"},game,cache,false),"Mod desconhecido não entra na autorização automática");
         var wrongBuild=Clone(catalog);wrongBuild.GameFileVersion="2.5.0.99";refuse(()=>AutoInstallPlan.Build(wrongBuild,new[]{"Addon"},game,cache,false),"Build divergente bloqueia planejamento antes de qualquer cópia");
-        string updated=Game(root,"updated",true);refuse(()=>AutoInstallPlan.Build(catalog,new[]{"Addon"},updated,cache,false),"Jogo atualizado bloqueia planejamento automático");
+        string updated=Game(root,"updated",true);Base(updated,catalog);
+        check(AutoInstallPlan.Build(catalog,new[]{"Addon"},updated,cache,false).ReadyMods.Count==2,"Jogo atualizado permite planejamento automático");
         Write(game,catalog.Packages[2].Files[0].Path,"edição alheia");refuse(()=>AutoInstallPlan.Build(catalog,new[]{"Addon"},game,cache,false),"Arquivo alterado recusa instalação automática");check(File.ReadAllText(Safe.In(game,catalog.Packages[2].Files[0].Path))=="edição alheia","Planejamento recusado preserva a alteração existente");
         string untouched=Game(root,"untouched");Base(untouched,catalog);var untouchedBefore=Snapshot(untouched);AutoInstallPlan.Build(catalog,new[]{"Addon"},untouched,cache,false);var after=Snapshot(untouched);
         check(untouchedBefore.Count==after.Count&&untouchedBefore.All(p=>after.ContainsKey(p.Key)&&after[p.Key]==p.Value)&&!Directory.Exists(Path.Combine(untouched,".CoopModsOnline")),"Planejamento não escreve metadados, arquivos ou recibos no jogo");
