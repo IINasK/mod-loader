@@ -15,6 +15,9 @@ internal static class GeneralP2PCleanupTests {
             OfflineSenders(root,check);
             InterruptedDiscard(root,check);
             HistoryCapacity(root,check);
+            SelectionLimit(root,check);
+            IdleHistory(root,check);
+            ManifestEquality(check);
             AbandonedPreparation(root,check);
             UnsafeTargets(root,check);
             ReceiverArtifacts(root,check);
@@ -42,6 +45,68 @@ internal static class GeneralP2PCleanupTests {
         Directory.CreateDirectory(Safe.In(folder,".stfolder"));return folder;
     }
     static void Persist(P2PService service){Safe.WriteJson(Safe.In(service.Root,"sessions.json"),service.Sessions);}
+    static void IdleHistory(string root,Action<bool,string> check){
+        using(var service=new P2PService(Safe.In(root,"idle"),Safe.In(root,"idle-files"),true)){
+            var item=Session(true,true);
+            item.TransportReleased=true;
+            service.Sessions.Add(item);
+            string folder=Directory.CreateDirectory(service.Folder(item)).FullName;
+            check(!service.NeedsSharingConnection(),"A released directory does not require a network connection.");
+            string note=Safe.In(folder,"local.txt");
+            File.WriteAllText(note,"local");
+            service.CleanupCompletedTransfers();
+            check(!service.NeedsSharingConnection()&&File.ReadAllText(note)=="local","An unrelated file stays local and does not restart the engine.");
+        }
+    }
+    static void SelectionLimit(string root,Action<bool,string> check){
+        var files=Enumerable.Range(0,FixedInstaller.ExtraResetLimit+1)
+            .Select(i=>new OwnedChange{Path="archive/pc/mod/extra"+i+".archive",Before=new string('a',64)}).ToArray();
+        var group=new P2PSyncExtra{BackupAllowed=true};
+        var comparison=new P2PSyncComparison{Extras=new[]{group,new P2PSyncExtra{BackupAllowed=true,Files=files.Skip(files.Length-1).ToArray()}}};
+        foreach(int count in new[]{files.Length-2,files.Length-1}){
+            group.Files=files.Take(count).ToArray();
+            check(P2PService.SelectedCleanup(comparison,new[]{0}).Count==count,"Accept an eligible selection of "+count+" files.");
+        }
+        bool rejected=false;
+        try{P2PService.SelectedCleanup(comparison,new[]{0,1});}catch(IOException){rejected=true;}
+        check(rejected,"Limit applies to files across groups, before committing a choice.");
+        var home=Safe.In(root,"limits");
+        var store=Safe.In(root,"limit-store");
+        var prior=Session(false,false,true);
+        prior.Automatic=prior.Deferred=prior.CompareBeforePack=prior.ModsOnly=true;
+        prior.Size=0;prior.SyncCleanup=files.ToList();
+        var other=Session(true,false);
+        using(var service=new P2PService(home,store,true)){
+            service.Sessions.AddRange(new[]{prior,other});
+            Persist(service);
+        }
+        using(var service=new P2PService(home,store,true)){
+            var restored=service.Sessions.Single(s=>s.Id==prior.Id);
+            check(restored.SyncCleanup==null&&restored.Error!=null&&!restored.AutoSyncOnClean&&
+                service.Sessions.Any(s=>s.Id==other.Id),"An old rejected selection can be reviewed again without losing another session.");
+        }
+    }
+    static void ManifestEquality(Action<bool,string> check){
+        Func<InstalledSnapshotManifest> make=()=>new InstalledSnapshotManifest{
+            Project=new GeneralModList{Categories=new List<string>{"A","B"}},
+            ManualUpdateMods=new List<string>{"a","b"},ProjectManualUpdateMods=new List<string>{"a","b","c"}
+        };
+        var left=make();var right=make();
+        foreach(string key in new[]{"A","B"})left.Project.CategoryDescriptions.Add(key,key);
+        foreach(string key in new[]{"B","A"})right.Project.CategoryDescriptions.Add(key,key);
+        right.ManualUpdateMods.Reverse();right.ProjectManualUpdateMods.Reverse();
+        P2PService.VerifyExactContents(left,right);
+        check(true,"Map insertion order and preference order do not change an approved pack.");
+        Action<string> reject=label=>{
+            bool failed=false;
+            try{P2PService.VerifyExactContents(left,right);}catch(IOException){failed=true;}
+            check(failed,label);
+        };
+        right.Project.Categories.Reverse();reject("Category order still matters.");
+        right.Project.Categories.Reverse();right.Project.CategoryDescriptions["A"]="changed";reject("Descriptions still matter.");
+        right.Project.CategoryDescriptions["A"]="A";right.ProjectManualUpdateMods.Remove("c");reject("Project preferences still matter.");
+        right.ProjectManualUpdateMods.Add("c");right.ManualUpdateMods[0]="a";reject("Duplicated IDs cannot replace another preference.");
+    }
     static void HistoryCapacity(string root,Action<bool,string> check){
         string home=Safe.In(root,"history"),store=Safe.In(root,"history-packs");
         var completed=Session(false,true,true);
@@ -51,7 +116,11 @@ internal static class GeneralP2PCleanupTests {
         canceled.Discarded=canceled.TransportReleased=canceled.ReceiptClosed=true;
         using(var service=new P2PService(home,store,true)){
             service.Sessions.AddRange(new[]{completed,canceled});
-            for(int i=0;i<98;i++){
+            var partial=Session(false,true,true);
+            partial.TransportReleased=partial.ReceiptClosed=partial.InstallArtifactsCleaned=partial.ListImported=partial.ModsOnly=true;
+            partial.SkippedModNames=new[]{"Fixture"};
+            service.Sessions.Insert(0,partial);
+            for(int i=0;i<97;i++){
                 var active=Session(true,false,true);
                 active.SelectedMods=Enumerable.Range(0,600).Select(n=>"fixture-mod-entry-"+n).ToArray();
                 service.Sessions.Add(active);
@@ -133,6 +202,9 @@ internal static class GeneralP2PCleanupTests {
             check(!Directory.Exists(locked)&&!completed.CleanupPending&&!reopened.Engine.Running,"A background retry finishes cleanup after releasing the ZIP, without reopening sharing or starting the helper.");
             reopened.CleanupCompletedTransfers();
             check(!Directory.Exists(completedPath),"Repeated cleanup is idempotent and does not recreate a completed transfer directory.");
+            Directory.CreateDirectory(completedPath);
+            reopened.CleanupCompletedTransfers();
+            check(!Directory.Exists(completedPath),"Retry removes an empty session directory even after release.");
             var withPersonal=Payload(reopened,completed);
             string note=Safe.In(withPersonal,"personal.txt");
             File.WriteAllText(note,"preserve");

@@ -67,7 +67,9 @@ internal static class InstalledSnapshotP2PTests {
             Wait(()=>!String.IsNullOrEmpty(bad.Error)&&bad.Stage==null,"ZIP corrompido não produziu erro em 40 segundos.");
             Check(checks,!bad.Completed&&bad.ReceiptId==null&&File.Exists(badZip),"Hash recebido incorreto impede instalação e preserva ZIP para revisão ou tentativa posterior.");
             Check(checks,Directory.GetFiles(negativeTarget,"*",SearchOption.AllDirectories).All(p=>Path.GetFileName(p)==".fixture-only")&&!Directory.Exists(Path.Combine(negativeData,"Snapshots")),"Pacote corrompido não modifica destino nem cria recibo de instalação.");
+            string discarded=receiver.Folder(bad);
             receiver.Remove(bad);receiver.Remove(accepted);sender.Remove(sent);
+            Check(checks,!Directory.Exists(discarded),"Descartar o pacote corrompido remove o ZIP e a pasta temporária.");
             Check(checks,FolderCount(sender)==0&&FolderCount(receiver)==0&&File.Exists(Safe.In(target,"mods/fixture.txt")),"Encerrar sessões preserva instalações e não deixa compartilhamento ativo.");
             sender.Dispose();receiver.Dispose();Check(checks,!sender.Engine.Running&&!receiver.Engine.Running,"Finalização encerra apenas os dois auxiliares deste ensaio.");
             ResumeTransfer(root,checks,officialExe);
@@ -178,7 +180,12 @@ internal static class InstalledSnapshotP2PTests {
                         import.PerformClick();
                         await UIWait(()=>receiving.ReceivedList!=null,"UI não concluiu e devolveu a lista instalada.");Check(checks,receiving.ReceivedList.Mods.Single(m=>m.Id=="fixture").Name=="Meu mod da UI"&&receiving.ReceivedList.Presets.Single().Name=="Meus amigos"&&receiving.InstalledReceiptId!=null,"One-sided dialog connection installs and returns names, presets and receipt.");
                         Check(checks,receiving.ReceivedList.Mods.Count==2&&receiving.ReceivedList.Mods.Single(m=>m.Id=="optional").Variants[0].Sources.Single()=="https://example.org/car.zip"&&receiver.InstalledManifest(receiver.Sessions.Single()).List.Mods.Count==1,"Real dialog transfer imports missing optional entries and public URLs without installed receipts or warning popups.");
-                        Check(checks,File.ReadAllText(Safe.In(target,"mods/ui.txt"))=="dialog transfer"&&!Directory.Exists(receiver.Folder(receiver.Sessions.Single())),"Conclusão pela UI contém o arquivo instalado e remove o temporário recebido.");phase("complete");
+                        Check(checks,File.ReadAllText(Safe.In(target,"mods/ui.txt"))=="dialog transfer"&&!Directory.Exists(receiver.Folder(receiver.Sessions.Single())),"Conclusão pela UI contém o arquivo instalado e remove o temporário recebido.");
+                        var delivery=sender.SnapshotSessions().Single(item=>item.Id==incoming.Id);
+                        await UIWait(()=>delivery.Completed&&!Directory.Exists(sender.Folder(delivery)),
+                            "O anfitrião não confirmou o recebimento ou não liberou o temporário.");
+                        Check(checks,delivery.Recipients.Single().Phase=="installed","O anfitrião recebeu a confirmação e liberou o ZIP.");
+                        phase("complete");
                     }catch(Exception ex){failure=ex;phase(ex.ToString());}finally{receiving.Dispose();sending.Dispose();host.Close();}
                 };
                 try{Application.Run(host);}finally{Application.ThreadException-=onError;}

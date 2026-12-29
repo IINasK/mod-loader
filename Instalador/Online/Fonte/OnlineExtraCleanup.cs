@@ -36,7 +36,7 @@ internal sealed class P2PSyncExtra {
 public sealed partial class FixedInstaller {
     const string ExtraResetOperation = "reset-extras";
     const string RedmodRoot = "mods";
-    const int ExtraResetLimit = 2000;
+    internal const int ExtraResetLimit = 2000;
     static readonly string[] ExtraFileRoots = {"archive/pc/mod", "r6/scripts", "r6/tweaks"};
     static readonly string[] ExtraBundleRoots = {"red4ext/plugins", "bin/x64/plugins/cyber_engine_tweaks/mods", RedmodRoot};
     static readonly string[] CleanupBundleRoots = ExtraBundleRoots.Concat(new[]{ExtraFileRoots[1]}).ToArray();

@@ -58,6 +58,7 @@ internal sealed class P2PSession {
     public List<OwnedChange> SyncCleanup;
     public int SyncLocalExtrasKept, SyncHostFilesDifferent;
     internal bool HasSyncDifferences {get{return SyncLocalExtrasKept>0||SyncHostFilesDifferent>0;}}
+    internal bool PartialSync {get{return ModsOnly&&(ReceiverSkippedCount>0||SkippedModNames!=null&&SkippedModNames.Length>0);}}
     [System.Web.Script.Serialization.ScriptIgnore] public volatile P2PInstallProgress InstallProgress;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile P2PSyncProgress SyncProgress;
     [System.Web.Script.Serialization.ScriptIgnore] public volatile int SyncMode;
@@ -152,6 +153,16 @@ internal sealed partial class P2PService : IDisposable {
         if(Sessions==null||Sessions.Count>100)throw new IOException("Registro de compartilhamentos inválido.");
         var ids=new HashSet<string>();
         foreach(var session in Sessions){
+            // Older receivers persisted the rejected selection before sending a choice.
+            // Recover only that pre-install state. Never infer permission to remove files.
+            if(session!=null&&!session.Sender&&session.CompareBeforePack&&!session.Completed&&!session.Discarded&&
+                session.PayloadHash==null&&session.TransactionId==null&&session.ReceiptId==null&&session.Phase==null&&
+                session.SyncCleanup!=null&&session.SyncCleanup.Count>FixedInstaller.ExtraResetLimit){
+                session.SyncCleanup=null;
+                session.ReceiveOptions=null;
+                session.AutoSyncOnClean=false;
+                session.Error=CleanupLimitMessage();
+            }
             Validate(session);
             session.Stage=null;
             if(!ids.Add(session.Id))throw new IOException("Compartilhamento repetido.");
@@ -173,7 +184,7 @@ internal sealed partial class P2PService : IDisposable {
         if(s.TransactionId!=null&&!Regex.IsMatch(s.TransactionId,@"\A[a-f0-9]{32}\z"))
             throw new IOException("Transação inválida.");
         if(s.CompareBeforePack&&(!s.Lifecycle||!s.Automatic||s.Recipients.Length>1))throw new IOException("Registro de comparação inválido.");
-        if(s.SyncCleanup!=null&&(s.Sender||!s.CompareBeforePack||s.SyncCleanup.Count>2000||
+        if(s.SyncCleanup!=null&&(s.Sender||!s.CompareBeforePack||s.SyncCleanup.Count>FixedInstaller.ExtraResetLimit||
             s.SyncCleanup.Any(file=>file==null||!FixedInstaller.SyncCleanupEntry(file.Path,file.Before))))
             throw new IOException("A seleção de remoção P2P é inválida.");
         if(s.Automatic&&!s.Deferred)throw new IOException("Registro automático inválido.");
@@ -213,7 +224,7 @@ internal sealed partial class P2PService : IDisposable {
     internal P2PSession[] SnapshotSessions(){lock(Sessions)return Sessions.ToArray();}
     internal bool NeedsSharingConnection(){
         return NeedsDiagnosticConnection()||SnapshotSessions().Any(s=>
-            !s.Completed&&(!s.Discarded||s.Sender)||Directory.Exists(Folder(s))||s.CleanupPending||
+            !s.Completed&&(!s.Discarded||s.Sender)||!s.TransportReleased&&Directory.Exists(Folder(s))||s.CleanupPending||
             s.Lifecycle&&(s.Sender?s.Recipients.Any(peer=>!peer.ReceiptClosed):!s.ReceiptClosed)||
             !s.Sender&&s.Completed&&!s.ListImported);
     }
@@ -232,7 +243,7 @@ internal sealed partial class P2PService : IDisposable {
         lock(Sessions){
             if(Sessions.Count<100)return true;
             int index=Sessions.FindIndex(s=>s.Mode=="installed-zip"&&s.TransportReleased&&!s.CleanupPending&&
-                !s.SyncBackupAvailable&&s.Stage==null&&(s.Discarded&&!s.Sender||s.Completed&&(s.HistoryDismissed||!s.HasSyncDifferences))&&
+                !s.SyncBackupAvailable&&s.Stage==null&&(s.Discarded&&!s.Sender||s.Completed&&(s.HistoryDismissed||!s.HasSyncDifferences&&!s.PartialSync))&&
                 (s.Sender||s.Discarded||s.ListImported&&s.InstallArtifactsCleaned)&&
                 (!s.Lifecycle||(s.Sender?s.Recipients.All(p=>p.ReceiptClosed):s.ReceiptClosed)));
             if(index<0)return false;
@@ -429,21 +440,22 @@ internal sealed partial class P2PService : IDisposable {
     void CleanupTransport(P2PSession s,bool retry=true){
         lock(startGate){
         Engine.RemoveFolder(s.Id);
-        if(s.Mode=="installed-zip"){
+        bool installed=s.Mode=="installed-zip";
+        Action release=()=>{
+            if(!installed){if(retry)P2PPack.DeleteSnapshot(Folder(s));else P2PPack.DeleteSnapshot(Folder(s),0);return;}
             ValidateCleanupTarget(s);
             ReleaseInstalledPayload(Folder(s));
-            if(!s.AwaitingCancelReceipt)CloseHostDecision(s);
-            return;
-        }
-        if(!retry){P2PPack.DeleteSnapshot(Folder(s),0);return;}
-        try{P2PPack.DeleteSnapshot(Folder(s));}
-        catch(IOException){
+        };
+        try{release();}
+        catch(IOException ex){
+            if(!retry||installed&&((ex.HResult&0xffff)!=32||!Directory.Exists(Folder(s))||Directory.EnumerateFileSystemEntries(Folder(s)).Any()))throw;
             if(SnapshotSessions().Any(other=>other.Id!=s.Id&&!other.Completed&&!other.Discarded&&!other.Paused))throw;
             // A stopped Windows watcher may retain the empty root. Restart only our idle helper.
             string executable=Engine.Executable;Engine.Dispose();
-            try{P2PPack.DeleteSnapshot(Folder(s));}
+            try{release();}
             finally{if(!disposed)Start(_=>{},executable,s.Id);}
         }
+        if(installed&&!s.AwaitingCancelReceipt)CloseHostDecision(s);
         }
     }
     internal P2PSession Share(GeneralModState state,IEnumerable<string> ids,FixedCatalog catalog,DownloadCache cache,Action<string> report){

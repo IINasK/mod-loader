@@ -27,12 +27,12 @@ internal sealed partial class P2PService {
             bool ready=session.Sender||installedCatalog!=null&&installedData!=null&&session.ReceiptId!=null;
             if(!discard&&!ready&&!clearDifferences)return;
             bool mayRelease=discard||session.Lifecycle||session.Sender||session.TransportReleased;
-            bool transport=(discard||ready)&&mayRelease&&(NeedsPayloadCleanup(Folder(session),session.TransportReleased)||discard&&!session.TransportReleased);
-            bool installation=ready&&!session.Sender&&!session.InstallArtifactsCleaned&&
-                (!discard||session.ReceiptId==session.TransactionId);
-            if(!transport&&!installation&&!session.CleanupPending&&(!clearDifferences||!File.Exists(SyncDifferencesPath(session))))return;
             FileStream offlineLease=null;
             try {
+                bool transport=(discard||ready)&&mayRelease&&(NeedsPayloadCleanup(Folder(session),session.TransportReleased)||discard&&!session.TransportReleased);
+                bool installation=ready&&!session.Sender&&!session.InstallArtifactsCleaned&&
+                    (!discard||session.ReceiptId==session.TransactionId);
+                if(!transport&&!installation&&!session.CleanupPending&&(!clearDifferences||!File.Exists(SyncDifferencesPath(session))))return;
                 // The private report is outside Syncthing. A second window can
                 // dismiss it without owning the transport's exclusive lease.
                 if(clearDifferences&&!transport)ForgetSyncDifferences(session);
@@ -91,7 +91,18 @@ internal sealed partial class P2PService {
         if(!Directory.Exists(folder))return false;
         if(!released)return true;
         Safe.NoLinks(folder);
-        return Directory.EnumerateFiles(folder).Any(PayloadName);
+        // Syncthing can release its last handle after the ZIP has gone.
+        // Revisit empty transports and marker-only folders without touching user files.
+        bool empty=true;
+        foreach(var entry in Directory.EnumerateFileSystemEntries(folder)){
+            empty=false;
+            if(PayloadName(entry)&&File.Exists(entry))return true;
+            if(Path.GetFileName(entry)==".stfolder"&&Directory.Exists(entry)){
+                Safe.NoLinks(entry);
+                if(!Directory.EnumerateFileSystemEntries(entry).Any())return true;
+            }
+        }
+        return empty;
     }
     // The transport lives in Documents. A user may put other files here.
     static void ReleaseInstalledPayload(string folder){

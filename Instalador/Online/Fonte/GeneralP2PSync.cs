@@ -468,19 +468,27 @@ internal sealed partial class P2PService {
         return selected;
     }
 
+    static bool SameModList(GeneralModList a,GeneralModList b){
+        return Safe.Json.Serialize(a)==Safe.Json.Serialize(b)||
+            GeneralUpdateOwnership.ReceiptJson(a)==GeneralUpdateOwnership.ReceiptJson(b);
+    }
+    static bool SamePreferences(List<string> a,List<string> b){
+        if(a==null||b==null)return (a==null||a.Count==0)&&(b==null||b.Count==0);
+        return a.Count==b.Count&&a.OrderBy(id=>id,StringComparer.Ordinal).SequenceEqual(b.OrderBy(id=>id,StringComparer.Ordinal));
+    }
     internal static void VerifyExactContents(InstalledSnapshotManifest preview,InstalledSnapshotManifest installed){
         string mismatch=preview.Name!=installed.Name?"Name":preview.ProjectName!=installed.ProjectName?"ProjectName":
             preview.TemplateId!=installed.TemplateId?"TemplateId":preview.TemplateSubset!=installed.TemplateSubset?"TemplateSubset":
             preview.BodyChoice!=installed.BodyChoice?"BodyChoice":preview.Game!=installed.Game?"Game":
             preview.GameFileVersion!=installed.GameFileVersion?"GameFileVersion":preview.ModsOnly!=installed.ModsOnly?"ModsOnly":
-            Safe.Json.Serialize(preview.Project)!=Safe.Json.Serialize(installed.Project)?"Project":null;
+            !SameModList(preview.Project,installed.Project)?"Project":null;
         if(mismatch!=null)
             throw new IOException(GeneralStyle.T("O projeto recebido ou seus presets diferem da prévia confirmada.",
                 "The received project or its presets differ from the approved preview.")+" ("+mismatch+")");
-        if(Safe.Json.Serialize(preview.List)!=Safe.Json.Serialize(installed.List)||
+        if(!SameModList(preview.List,installed.List)||
             !(preview.UnverifiedMods??new string[0]).SequenceEqual(installed.UnverifiedMods??new string[0])||
-            !(preview.ManualUpdateMods??new List<string>()).SequenceEqual(installed.ManualUpdateMods??new List<string>())||
-            !(preview.ProjectManualUpdateMods??new List<string>()).SequenceEqual(installed.ProjectManualUpdateMods??new List<string>()))
+            !SamePreferences(preview.ManualUpdateMods,installed.ManualUpdateMods)||
+            !SamePreferences(preview.ProjectManualUpdateMods,installed.ProjectManualUpdateMods))
             throw new IOException(GeneralStyle.T("Os mods recebidos não correspondem à seleção do anfitrião.","Received mods do not match the host's selection."));
         var expected=preview.Files.OrderBy(file=>file.Path,StringComparer.OrdinalIgnoreCase).ToArray();
         bool withConfigs=preview.HostConfigProtocol==2;
@@ -635,12 +643,23 @@ internal sealed partial class P2PService {
         if(File.Exists(path))File.Delete(path);
     }
 
+    internal static string CleanupLimitMessage(){
+        return String.Format(GeneralStyle.T("Selecione até {0} arquivos extras. Reduza a seleção e tente novamente.",
+            "Select up to {0} extra files. Reduce the selection and try again."),FixedInstaller.ExtraResetLimit);
+    }
+    internal static List<OwnedChange> SelectedCleanup(P2PSyncComparison comparison,int[] selected){
+        if(selected.Distinct().Count()!=selected.Length||selected.Any(index=>index<0||index>=comparison.Extras.Length||!comparison.Extras[index].CanBackup))
+            throw new IOException("A seleção de mods extras é inválida.");
+        var cleanup=selected.SelectMany(index=>comparison.Extras[index].Files).Take(FixedInstaller.ExtraResetLimit+1).ToList();
+        if(cleanup.Count>FixedInstaller.ExtraResetLimit)throw new IOException(CleanupLimitMessage());
+        if(cleanup.Any(file=>file==null||!FixedInstaller.SyncCleanupEntry(file.Path,file.Before)))
+            throw new IOException("A seleção de remoção P2P é inválida.");
+        return cleanup;
+    }
     internal void SubmitSyncChoice(P2PSyncComparison comparison,bool full,int[] selected=null) {
         var session=comparison.Session;
         selected=selected??new int[0];
-        if(selected.Distinct().Count()!=selected.Length||selected.Any(index=>index<0||index>=comparison.Extras.Length||!comparison.Extras[index].CanBackup))
-            throw new IOException("A seleção de mods extras é inválida.");
-        var cleanup=selected.SelectMany(index=>comparison.Extras[index].Files).ToList();
+        var cleanup=SelectedCleanup(comparison,selected);
         string hash;
         var preview=ReadSyncPreview(session,Engine.Device,out hash);
         bool exact=preview.RequiresMirror;

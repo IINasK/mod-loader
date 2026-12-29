@@ -311,7 +311,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
         foreach(var session in sessions){
             if(session.Discarded||session.HistoryDismissed||session.Mode!="installed-zip")continue;
             if(session.Sender&&session.Peer==null&&session.Recipients.Length==0)continue;
-            if(session.Completed&&!cards.ContainsKey(session)&&(session.Sender?session!=latestSent:
+            if(session.Completed&&!session.PartialSync&&!cards.ContainsKey(session)&&(session.Sender?session!=latestSent:
                 session.ListImported&&!session.SyncBackupAvailable&&!session.HasSyncDifferences))continue;
             TransferCard card;
             if(!cards.TryGetValue(session,out card)){
@@ -879,7 +879,7 @@ internal sealed class GeneralP2PDialog : GeneralDialog, IGeneralModMessageContex
 
             bool syncDifferences=session.HasSyncDifferences;
             int omitted=(session.SkippedModNames??new string[0]).Length;
-            bool incomplete=session.ModsOnly&&(omitted>0||session.ReceiverSkippedCount>0);
+            bool incomplete=session.PartialSync;
             bool ready=!incomplete&&!session.Sender&&session.Completed&&session.ListImported&&session.ProjectError==null&&(session.ModsOnly||session.ModsOutsidePack==0)&&!syncDifferences&&!session.SyncBackupRestored;
             string installedMessage=session.ModsOnly?T("Mods conferidos. Projeto salvo.","Mods verified. Project saved."):InstalledMessage;
             if(session.ModsOnly&&session.ModsOutsidePack>0)

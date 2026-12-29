@@ -7,6 +7,27 @@ using System.Reflection;
 using System.Windows.Forms;
 
 internal static class GeneralP2PUiTests {
+    static void CheckPartialHistory(P2PService service,FixedCatalog catalog,Action<bool,string> check){
+        var item=new P2PSession{Id="ml-"+Guid.NewGuid().ToString("N"),Hash=new string('b',64),Size=12,
+            Mode="installed-zip",Name="Fixture",ModsOnly=true,Completed=true,ListImported=true,Phase="installed"};
+        service.Sessions.Add(item);
+        try{
+            Func<int> reopened=()=>{
+                using(var dialog=new GeneralP2PDialog(service,new GeneralModState(),catalog,false)){
+                    typeof(GeneralP2PDialog).GetMethod("RefreshCards",BindingFlags.Instance|BindingFlags.NonPublic)
+                        .Invoke(dialog,new object[]{new Dictionary<P2PSession,P2PTransferStatus>()});
+                    return dialog.Content.Controls.Find("p2p-card",true).Length;
+                }
+            };
+            check(reopened()==0,"A complete import without outstanding actions stays hidden.");
+            item.SkippedModNames=new[]{"Fixture"};
+            check(reopened()==1,"Reopening shows the skipped mods even without a backup or extras.");
+            item.SkippedModNames=null;item.ReceiverSkippedCount=1;
+            check(reopened()==1,"A partial receipt stays visible when only the count is available.");
+            item.HistoryDismissed=true;
+            check(reopened()==0,"Dismissing the partial receipt hides it on reopen.");
+        }finally{service.Sessions.Remove(item);}
+    }
     static void CheckOffer(P2PService service,FixedCatalog catalog,Action<bool,string> check){
         var state=new GeneralModState{SelectedPreset="first",ProjectName="Demo"};
         state.List.Mods.Add(new GeneralModEntry{Id="a",Name="A"});
@@ -123,6 +144,7 @@ internal static class GeneralP2PUiTests {
             var foundGames=new List<string>{localGame};
             using(var service=new P2PService(Path.Combine(root,"private"),Path.Combine(root,"transport"),true)){
                 CheckOffer(service,catalog,check);
+                CheckPartialHistory(service,catalog,check);
                 foreach(string theme in new[]{"light","light-red","dark","black"})foreach(string locale in new[]{"pt","en"}){
                     GeneralStyle.UseTheme(theme);GeneralStyle.Language=locale;GeneralStyle.AnimationsEnabled=false;
                     CheckConnectionPrompt(root,theme,locale,check);

@@ -39,7 +39,13 @@ internal sealed class GeneralSyncReviewDialog : GeneralDialog {
         var keep = GeneralStyle.Button(T("Manter todos", "Keep all"), () => Complete(DialogResult.No));
         keep.Name = "KeepAllSyncExtras";
         var remove = GeneralStyle.Button(nightCoop?T("Guardar selecionados em backup","Back up selected"):
-            T("Remover selecionados", "Remove selected"), nightCoop?(Action)(()=>Complete(DialogResult.Yes)):ConfirmRemoval, true);
+            T("Remover selecionados", "Remove selected"), () => {
+                if(SelectedExtras.Sum(i=>comparison.Extras[i].Files.Length)>FixedInstaller.ExtraResetLimit){
+                    GeneralDialog.Message(this,P2PService.CleanupLimitMessage(),T("Arquivos extras","Extra files"));
+                    return;
+                }
+                if(nightCoop)Complete(DialogResult.Yes);else ConfirmRemoval();
+            }, true);
         remove.Name = "RemoveSelectedSyncExtras";
         ((GeneralButton)remove).Destructive = !nightCoop;
         remove.Enabled = false;
